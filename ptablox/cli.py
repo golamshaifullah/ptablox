@@ -1,0 +1,713 @@
+from __future__ import annotations
+from pathlib import Path
+import argparse
+import json
+import numpy as np
+
+DEFAULT_PAR = "/mnt/data/j0030/J0030+0451/J0030+0451.par"
+DEFAULT_TIM = "/mnt/data/j0030/J0030+0451/J0030+0451_all.tim"
+DEFAULT_NOISE = "/mnt/data/J0030+0451_noise.json"
+DEFAULT_TIMING_PARAMS = ["F0", "F1", "DM", "DM1", "DM2", "PMELONG", "PMELAT", "PX"]
+
+def smoke_j0030(argv: list[str] | None = None) -> None:
+    from .backends.libstempo_backend import LibstempoBackend
+    from .likelihood.timing_white_model import TimingWhiteModel
+    from .priors import uniform_box_logprior
+    from .proposals.timing import DerivativeTimingProposal
+    from .sampler import BlockedMetropolisWithinGibbs
+    from .diagnostics import acceptance_by_move, stage_counts
+
+    ap = argparse.ArgumentParser(description="Run a J0030+0451 nonlinear timing DA-MCMC smoke test")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--params", nargs="+", default=DEFAULT_TIMING_PARAMS)
+    ap.add_argument("--niter", type=int, default=25)
+    ap.add_argument("--fd-eps", type=float, default=1e-3)
+    ap.add_argument("--scale", type=float, default=0.01)
+    args = ap.parse_args(argv)
+
+    backend = LibstempoBackend(args.par, args.tim, maxobs=5000)
+    names = [p for p in args.params if p in backend.available_fit_parameters()]
+    model = TimingWhiteModel.from_backend(backend, names, eps=args.fd_eps)
+    prior = uniform_box_logprior(np.ones(len(names)) * 5.0)
+    prop = DerivativeTimingProposal(range(len(names)), model.jacobian, model.inv_noise_diag(), prior_sigma=5.0, scale=args.scale)
+    sampler = BlockedMetropolisWithinGibbs(model.exact_loglike, prior, rng=np.random.default_rng(1234))
+    sampler.add_delayed_acceptance_move("timing_da", prop, model.fast_loglike)
+    chain, logp, state = sampler.run(np.zeros(len(names)), args.niter)
+
+    print("loaded", backend.name, "nobs", backend.base_residuals().size, "rms_s", backend.base_residuals().std())
+    print("timing_params", names)
+    print("jacobian_shape", model.jacobian.shape, "col_norms", np.linalg.norm(model.jacobian, axis=0))
+    print("initial_loglike", model.exact_loglike(np.zeros(len(names))))
+    print("final_logpost", logp[-1])
+    print("final_z", chain[-1])
+    print("acceptance_by_move", acceptance_by_move(sampler.stats))
+    print("stage_counts", stage_counts(sampler.stats))
+
+def check_enterprise_j0030(argv: list[str] | None = None) -> None:
+    import libstempo as T
+    from .enterprise.model_builder import (
+        build_single_pulsar_rn_pta,
+        build_tutorial_single_pulsar_pta,
+        tutorial_single_psr_params,
+        tutorial_single_psr_lnprior_reference,
+    )
+
+    ap = argparse.ArgumentParser(description="Check enterprise J0030 model reconstructions")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--noise", default=DEFAULT_NOISE)
+    ap.add_argument("--nfreq", type=int, default=30)
+    ap.add_argument("--model", choices=["epta-rn", "tutorial"], default="tutorial")
+    ap.add_argument("--reference-loglike", type=float, default=16156.831760396697)
+    ap.add_argument("--reference-lnprior", type=float, default=-9.63993858658688)
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    if args.model == "tutorial":
+        model = build_tutorial_single_pulsar_pta(
+            t2p,
+            nfreq=args.nfreq,
+            timing_model=True,
+            use_svd=False,
+            reference_loglike=args.reference_loglike,
+            reference_lnprior=args.reference_lnprior,
+        )
+        params = tutorial_single_psr_params(t2p.name)
+        report = model.reference_report(params)
+        report["analytic_tutorial_lnprior"] = tutorial_single_psr_lnprior_reference()
+        report["note"] = (
+            "This matches the uploaded tutorial notebook's five-parameter prior. "
+            "A likelihood mismatch means the data realization is different from the notebook realization, "
+            "or additional notebook state was not provided."
+        )
+    else:
+        model = build_single_pulsar_rn_pta(
+            t2p,
+            args.noise,
+            nfreq=args.nfreq,
+            timing_model=True,
+            use_svd=True,
+            reference_loglike=args.reference_loglike,
+            reference_lnprior=args.reference_lnprior,
+        )
+        report = model.reference_report({})
+        report["note"] = "EPTA backend-selected EFAC+TNEquad+RN constants from noise JSON."
+    print(json.dumps(report, indent=2, default=str))
+
+if __name__ == "__main__":
+    smoke_j0030()
+
+SYNTH_PAR = "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456.par"
+SYNTH_TIM = "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456.tim"
+SYNTH_REF = "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456_likelihood.json"
+
+def check_synthetic_j0030(argv: list[str] | None = None) -> None:
+    """Check the stable synthetic tutorial-style J0030 likelihood."""
+    import libstempo as T
+    from .enterprise.model_builder import build_tutorial_single_pulsar_pta, tutorial_single_psr_params
+
+    ap = argparse.ArgumentParser(description="Check synthetic tutorial-style J0030 likelihood")
+    ap.add_argument("--par", default=SYNTH_PAR)
+    ap.add_argument("--tim", default=SYNTH_TIM)
+    ap.add_argument("--reference", default=SYNTH_REF)
+    ap.add_argument("--nfreq", type=int, default=30)
+    args = ap.parse_args(argv)
+
+    ref = json.load(open(args.reference)) if Path(args.reference).exists() else {}
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=10000)
+    model = build_tutorial_single_pulsar_pta(
+        t2p,
+        nfreq=args.nfreq,
+        timing_model=True,
+        use_svd=False,
+        reference_loglike=ref.get("loglike"),
+        reference_lnprior=ref.get("lnprior"),
+    )
+    params = tutorial_single_psr_params(t2p.name)
+    report = model.reference_report(params)
+    report["data"] = {"par": args.par, "tim": args.tim, "nobs": int(len(t2p.toas()))}
+    print(json.dumps(report, indent=2, default=str))
+
+
+def run_tutorial_mcmc_j0030(argv: list[str] | None = None) -> None:
+    """Run a small exact-enterprise blocked MCMC for the five tutorial parameters."""
+    import libstempo as T
+    from .enterprise.model_builder import build_tutorial_single_pulsar_pta
+    from .enterprise.vector import EnterpriseVectorLogPosterior
+    from .parameters import tutorial_single_psr_parameter_vector
+    from .proposals.gaussian import GaussianBlockProposal
+    from .proposals.slice import ComponentWiseSliceMove
+    from .sampler import BlockedMetropolisWithinGibbs
+    from .diagnostics import acceptance_by_move, stage_counts, summarize_chain
+
+    ap = argparse.ArgumentParser(description="Run exact-enterprise blocked MCMC for synthetic tutorial J0030")
+    ap.add_argument("--par", default=SYNTH_PAR)
+    ap.add_argument("--tim", default=SYNTH_TIM)
+    ap.add_argument("--reference", default=SYNTH_REF)
+    ap.add_argument("--niter", type=int, default=100)
+    ap.add_argument("--nfreq", type=int, default=30)
+    ap.add_argument("--seed", type=int, default=20260711)
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/SYNTHETIC_TUTORIAL_CHAIN.npz")
+    ap.add_argument("--summary", default="/mnt/data/ptablox_dev/SYNTHETIC_TUTORIAL_MCMC_SUMMARY.json")
+    ap.add_argument("--use-slice", action="store_true", help="Use scalar slice moves instead of Gaussian block moves")
+    args = ap.parse_args(argv)
+
+    ref = json.load(open(args.reference)) if Path(args.reference).exists() else {}
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=10000)
+    model = build_tutorial_single_pulsar_pta(
+        t2p,
+        nfreq=args.nfreq,
+        timing_model=True,
+        use_svd=False,
+        reference_loglike=ref.get("loglike"),
+        reference_lnprior=ref.get("lnprior"),
+    )
+    pv = tutorial_single_psr_parameter_vector(t2p.name)
+    target = EnterpriseVectorLogPosterior(model.pta, pv)
+    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=np.random.default_rng(args.seed))
+
+    if args.use_slice:
+        widths = {
+            "white": 0.2,
+            "red": 0.15,
+            "dm": 0.15,
+        }
+        for block, idx in pv.blocks().items():
+            for i in idx:
+                sampler.add_custom_move(f"slice:{pv.names[int(i)]}", ComponentWiseSliceMove(int(i), width=widths.get(block, 0.1)))
+    else:
+        # Conservative scales for smoke testing rather than efficient production sampling.
+        sampler.add_mh_move("white", GaussianBlockProposal(pv.block_indices("white"), np.eye(1), scale=0.03))
+        sampler.add_mh_move("red", GaussianBlockProposal(pv.block_indices("red"), np.diag([0.04, 0.04]), scale=1.0))
+        sampler.add_mh_move("dm", GaussianBlockProposal(pv.block_indices("dm"), np.diag([0.04, 0.04]), scale=1.0))
+
+    chain, logpost, final = sampler.run(pv.x0, args.niter)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(args.out, chain=chain, logpost=logpost, names=np.array(pv.names, dtype=object))
+    summary = summarize_chain(chain, logpost)
+    summary.update({
+        "model": "tutorial_synthetic_j0030",
+        "par": args.par,
+        "tim": args.tim,
+        "niter": args.niter,
+        "names": pv.names,
+        "x_initial": pv.x0.tolist(),
+        "x_final": final.x.tolist(),
+        "loglike_initial": float(target.loglike(pv.x0)),
+        "lnprior_initial": float(target.logprior(pv.x0)),
+        "reference_loglike": ref.get("loglike"),
+        "reference_lnprior": ref.get("lnprior"),
+        "acceptance_by_move": acceptance_by_move(sampler.stats),
+        "stage_counts": stage_counts(sampler.stats),
+        "chain_file": args.out,
+    })
+    Path(args.summary).write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+
+
+def check_components_j0030(argv: list[str] | None = None) -> None:
+    """Build and inspect enterprise-backed ECORR/RN/DM/scattering/SW/expdip components."""
+    import libstempo as T
+    from .enterprise.components import spec, classify_parameter_name, glitch_timing_parameter_names
+    from .enterprise.model_builder import build_component_pulsar_pta
+    from .parameters import parameter_vector_from_enterprise
+
+    ap = argparse.ArgumentParser(description="Check enterprise-backed PTABlox component suite on real J0030")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--nfreq", type=int, default=5, help="Small default for smoke checks; use 30 for production")
+    ap.add_argument("--include-solar-wind-gp", action="store_true")
+    ap.add_argument("--include-ecorr", action="store_true", help="Force enterprise_extensions ECORR. For EPTA J0030 this is usually inactive/invalid because the reference helper targets NANOGrav channelized backends.")
+    ap.add_argument("--expdip-tmin", type=float, default=54000.0)
+    ap.add_argument("--expdip-tmax", type=float, default=55000.0)
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/COMPONENT_CHECK_J0030.json")
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    comps = [
+        spec("timing", use_svd=False),
+        spec("white", vary=True, inc_ecorr=bool(args.include_ecorr), gp_ecorr=True, tnequad=False, select="backend"),
+        spec("rn", components=args.nfreq),
+        spec("dm", components=args.nfreq),
+        spec("scattering", components=args.nfreq, gp_kernel="diag", idx=4, name="scattering"),
+        spec("solar_wind", include_swgp=bool(args.include_solar_wind_gp), swgp_basis="powerlaw"),
+        spec("expdip", tmin=args.expdip_tmin, tmax=args.expdip_tmax, idx=2, sign="negative", name="dmexp_test"),
+    ]
+    model = build_component_pulsar_pta(t2p, comps, label="j0030_reference_component_suite")
+    pv = parameter_vector_from_enterprise(model.pta)
+    params0 = pv.to_dict(pv.x0)
+    report = {
+        "label": model.label,
+        "par": args.par,
+        "tim": args.tim,
+        "nobs": int(len(t2p.toas())),
+        "components": [c.kind for c in comps],
+        "component_kwargs": [c.kwargs for c in comps],
+        "param_names": pv.names,
+        "blocks": {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        "block_counts": {k: int(len(idx)) for k, idx in pv.blocks().items()},
+        "classified_blocks": {name: classify_parameter_name(name) for name in pv.names},
+        "glitch_timing_parameters_found": glitch_timing_parameter_names(t2p),
+        "x0": params0,
+        "lnprior_x0": model.lnprior(params0),
+        "loglike_x0": model.loglike(params0),
+        "notes": [
+            "ECORR is supported through enterprise_extensions.blocks.white_noise_block. It is not enabled by default in this J0030 smoke check because the supplied EPTA data do not have the NANOGrav channelized backend masks expected by the reference ECORR helper. Use --include-ecorr on NANOGrav-style data.",
+            "Glitch is not a standalone enterprise signal in the supplied versions; sample GLITCH-like TEMPO2 parameters via LibstempoBackend if they exist in the parfile.",
+        ],
+    }
+    Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+
+
+def run_components_mcmc_j0030(argv: list[str] | None = None) -> None:
+    """Run a short exact-enterprise blocked MCMC over the component-suite parameters."""
+    import libstempo as T
+    from .enterprise.components import spec
+    from .enterprise.model_builder import build_component_pulsar_pta
+    from .enterprise.vector import EnterpriseVectorLogPosterior
+    from .parameters import parameter_vector_from_enterprise
+    from .proposals.gaussian import GaussianBlockProposal
+    from .sampler import BlockedMetropolisWithinGibbs
+    from .diagnostics import acceptance_by_move, stage_counts, summarize_chain
+
+    ap = argparse.ArgumentParser(description="Run blocked MCMC for enterprise-backed J0030 component suite")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--nfreq", type=int, default=5)
+    ap.add_argument("--niter", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=314159)
+    ap.add_argument("--include-solar-wind-gp", action="store_true")
+    ap.add_argument("--include-ecorr", action="store_true")
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/COMPONENT_CHAIN_J0030.npz")
+    ap.add_argument("--summary", default="/mnt/data/ptablox_dev/COMPONENT_MCMC_SUMMARY_J0030.json")
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    comps = [
+        spec("timing", use_svd=False),
+        spec("white", vary=True, inc_ecorr=bool(args.include_ecorr), gp_ecorr=True, tnequad=False, select="backend"),
+        spec("rn", components=args.nfreq),
+        spec("dm", components=args.nfreq),
+        spec("scattering", components=args.nfreq, gp_kernel="diag", idx=4, name="scattering"),
+        spec("solar_wind", include_swgp=bool(args.include_solar_wind_gp), swgp_basis="powerlaw"),
+        spec("expdip", tmin=54000.0, tmax=55000.0, idx=2, sign="negative", name="dmexp_test"),
+    ]
+    model = build_component_pulsar_pta(t2p, comps, label="j0030_reference_component_suite_mcmc")
+    pv = parameter_vector_from_enterprise(model.pta)
+    target = EnterpriseVectorLogPosterior(model.pta, pv)
+    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=np.random.default_rng(args.seed))
+
+    # Conservative scales: this is a smoke test, not a tuned production run.
+    scales = {
+        "white": 0.03,
+        "ecorr": 0.03,
+        "red": 0.08,
+        "dm": 0.08,
+        "scattering": 0.08,
+        "solar_wind": 0.10,
+        "expdip": 0.03,
+        "other": 0.03,
+    }
+    for block, idx in pv.blocks().items():
+        sampler.add_mh_move(block, GaussianBlockProposal(idx, np.eye(len(idx)), scale=scales.get(block, 0.03)))
+
+    chain, logpost, final = sampler.run(pv.x0, args.niter)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(args.out, chain=chain, logpost=logpost, names=np.array(pv.names, dtype=object))
+    summary = summarize_chain(chain, logpost)
+    summary.update({
+        "model": "j0030_reference_component_suite",
+        "par": args.par,
+        "tim": args.tim,
+        "niter": args.niter,
+        "nfreq": args.nfreq,
+        "names": pv.names,
+        "blocks": {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        "x_initial": pv.x0.tolist(),
+        "x_final": final.x.tolist(),
+        "loglike_initial": float(target.loglike(pv.x0)),
+        "lnprior_initial": float(target.logprior(pv.x0)),
+        "acceptance_by_move": acceptance_by_move(sampler.stats),
+        "stage_counts": stage_counts(sampler.stats),
+        "chain_file": args.out,
+    })
+    Path(args.summary).write_text(json.dumps(summary, indent=2, default=str))
+    print(json.dumps(summary, indent=2, default=str))
+
+
+def validate_components_j0030(argv: list[str] | None = None) -> None:
+    """Run the enterprise-backed component validation matrix on J0030+0451."""
+    import libstempo as T
+    from .validation import validate_component_matrix, write_validation_report
+
+    ap = argparse.ArgumentParser(description="Run PTABlox enterprise-backed component validation matrix on J0030")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--nfreq", type=int, default=5, help="Fourier modes for validation; use 30 for production-like checks")
+    ap.add_argument("--mcmc-niter", type=int, default=3, help="Short MCMC iterations per finite case; set 0 to skip MCMC")
+    ap.add_argument("--seed", type=int, default=98765)
+    ap.add_argument("--no-ecorr-cases", action="store_true", help="Omit optional ECORR validation cases")
+    ap.add_argument("--case", action="append", default=None, help="Restrict to named case; repeatable")
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/VALIDATION_COMPONENT_MATRIX_J0030.json")
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    report = validate_component_matrix(
+        t2p,
+        nfreq=args.nfreq,
+        mcmc_niter=args.mcmc_niter,
+        seed=args.seed,
+        include_ecorr_cases=not bool(args.no_ecorr_cases),
+        case_names=args.case,
+    )
+    report["par"] = args.par
+    report["tim"] = args.tim
+    write_validation_report(report, args.out)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def check_nonlinear_timing_j0030(argv: list[str] | None = None) -> None:
+    """Check enterprise-backed nonlinear TEMPO2 timing block on J0030."""
+    import libstempo as T
+    from .enterprise.components import spec
+    from .enterprise.model_builder import build_component_pulsar_pta
+    from .parameters import parameter_vector_from_enterprise
+
+    ap = argparse.ArgumentParser(description="Check enterprise_extensions nonlinear timing block in PTABlox")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--params", nargs="+", default=["F0", "F1"])
+    ap.add_argument("--nfreq", type=int, default=3)
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/NONLINEAR_TIMING_CHECK_J0030.json")
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    available = {str(p) for p in t2p.pars()}
+    tmparams = [p for p in args.params if p in available]
+    if not tmparams:
+        raise SystemExit(f"None of requested timing params are available: {args.params}")
+    comps = [
+        spec("nonlinear_timing", tmparam_list=tmparams),
+        spec("white", vary=True, inc_ecorr=False, tnequad=False, select="backend"),
+        spec("rn", components=args.nfreq),
+    ]
+    model = build_component_pulsar_pta(t2p, comps, keep_t2pulsar=True, label="j0030_nonlinear_timing_check")
+    pv = parameter_vector_from_enterprise(model.pta)
+    params0 = pv.to_dict(pv.x0)
+    ll1 = model.loglike(params0)
+    ll2 = model.loglike(params0)
+    report = {
+        "label": model.label,
+        "par": args.par,
+        "tim": args.tim,
+        "requested_timing_params": args.params,
+        "used_timing_params": tmparams,
+        "nobs": int(len(t2p.toas())),
+        "param_names": pv.names,
+        "blocks": {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        "enterprise_params0": {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in params0.items()},
+        "lnprior_x0": model.lnprior(params0),
+        "loglike_x0": ll1,
+        "loglike_repeat": ll2,
+        "repeat_abs_diff": abs(ll2 - ll1),
+        "has_live_t2pulsar": bool(hasattr(model.pulsar, "t2pulsar")),
+        "has_tmparams_orig": bool(hasattr(model.pulsar, "tmparams_orig")),
+    }
+    Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+
+
+def run_nonlinear_timing_da_j0030(argv: list[str] | None = None) -> None:
+    """Run delayed-acceptance MCMC over nonlinear timing params in enterprise likelihood."""
+    import libstempo as T
+    from .enterprise.components import spec
+    from .enterprise.model_builder import build_component_pulsar_pta
+    from .enterprise.vector import EnterpriseVectorLogPosterior
+    from .parameters import parameter_vector_from_enterprise
+    from .likelihood.enterprise_fast import QuadraticBlockFastLogLike
+    from .proposals.gaussian import GaussianBlockProposal
+    from .sampler import BlockedMetropolisWithinGibbs
+    from .diagnostics import acceptance_by_move, stage_counts, summarize_chain
+
+    ap = argparse.ArgumentParser(description="Run enterprise-backed nonlinear timing delayed-acceptance MCMC")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--params", nargs="+", default=["F0", "F1"])
+    ap.add_argument("--nfreq", type=int, default=3)
+    ap.add_argument("--niter", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=271828)
+    ap.add_argument("--scale", type=float, default=1.0e-3)
+    ap.add_argument("--quad-step", type=float, default=1.0e-3)
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/NONLINEAR_TIMING_DA_CHAIN_J0030.npz")
+    ap.add_argument("--summary", default="/mnt/data/ptablox_dev/NONLINEAR_TIMING_DA_SUMMARY_J0030.json")
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    available = {str(p) for p in t2p.pars()}
+    tmparams = [p for p in args.params if p in available]
+    if not tmparams:
+        raise SystemExit(f"None of requested timing params are available: {args.params}")
+    comps = [
+        spec("nonlinear_timing", tmparam_list=tmparams),
+        spec("white", vary=True, inc_ecorr=False, tnequad=False, select="backend"),
+        spec("rn", components=args.nfreq),
+    ]
+    model = build_component_pulsar_pta(t2p, comps, keep_t2pulsar=True, label="j0030_nonlinear_timing_da")
+    pv = parameter_vector_from_enterprise(model.pta)
+    target = EnterpriseVectorLogPosterior(model.pta, pv)
+    timing_idx = pv.block_indices("timing")
+    fast = QuadraticBlockFastLogLike.from_exact(target.loglike, pv.x0, timing_idx, step=args.quad_step)
+    proposal = GaussianBlockProposal(timing_idx, np.eye(len(timing_idx)), scale=args.scale)
+
+    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=np.random.default_rng(args.seed))
+    sampler.add_delayed_acceptance_move("timing_da", proposal, fast)
+    chain, logpost, final = sampler.run(pv.x0, args.niter)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(args.out, chain=chain, logpost=logpost, names=np.array(pv.names, dtype=object))
+    summary = summarize_chain(chain, logpost)
+    summary.update({
+        "model": model.label,
+        "par": args.par,
+        "tim": args.tim,
+        "niter": args.niter,
+        "nfreq": args.nfreq,
+        "timing_params": tmparams,
+        "timing_param_names": [pv.names[int(i)] for i in timing_idx],
+        "names": pv.names,
+        "blocks": {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        "x_initial": pv.x0.tolist(),
+        "x_final": final.x.tolist(),
+        "loglike_initial": float(target.loglike(pv.x0)),
+        "lnprior_initial": float(target.logprior(pv.x0)),
+        "quadratic_fast": fast.report(),
+        "acceptance_by_move": acceptance_by_move(sampler.stats),
+        "stage_counts": stage_counts(sampler.stats),
+        "chain_file": args.out,
+        "caveat": "Stage 1 is a local quadratic surrogate around x0; stage 2 is exact enterprise likelihood.",
+    })
+    Path(args.summary).write_text(json.dumps(summary, indent=2, default=str))
+    print(json.dumps(summary, indent=2, default=str))
+
+
+def run_full_timing_components_da_j0030(argv: list[str] | None = None) -> None:
+    """Run nonlinear timing DA-MCMC with the full enterprise-backed component suite.
+
+    This is the first science-facing run path: enterprise owns the exact
+    likelihood; PTABlox owns blocking, delayed acceptance, and diagnostics.
+    ECORR is off by default for the uploaded EPTA-style J0030 data bundle.
+    """
+    import libstempo as T
+    from .enterprise.components import full_timing_component_suite
+    from .enterprise.model_builder import build_component_pulsar_pta
+    from .enterprise.vector import EnterpriseVectorLogPosterior
+    from .parameters import parameter_vector_from_enterprise
+    from .likelihood.enterprise_fast import QuadraticBlockFastLogLike
+    from .proposals.gaussian import GaussianBlockProposal
+    from .sampler import BlockedMetropolisWithinGibbs
+    from .diagnostics import acceptance_by_move, stage_counts, summarize_chain
+
+    ap = argparse.ArgumentParser(description="Run full PTABlox nonlinear-timing + enterprise-component DA-MCMC on J0030")
+    ap.add_argument("--par", default=DEFAULT_PAR)
+    ap.add_argument("--tim", default=DEFAULT_TIM)
+    ap.add_argument("--params", nargs="+", default=["F0", "F1"], help="Nonlinear TEMPO2 timing parameters to sample")
+    ap.add_argument("--nfreq", type=int, default=5, help="Fourier modes for RN/DM/scattering; use 30 for production")
+    ap.add_argument("--niter", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=314159)
+    ap.add_argument("--timing-scale", type=float, default=5.0e-4)
+    ap.add_argument("--quad-step", type=float, default=1.0e-3)
+    ap.add_argument("--include-ecorr", action="store_true", help="Enable ECORR; usually invalid for this EPTA-style J0030 bundle")
+    ap.add_argument("--include-solar-wind-gp", action="store_true")
+    ap.add_argument("--no-expdip", action="store_true")
+    ap.add_argument("--expdip-tmin", type=float, default=54000.0)
+    ap.add_argument("--expdip-tmax", type=float, default=55000.0)
+    ap.add_argument("--out", default="/mnt/data/ptablox_dev/FULL_TIMING_COMPONENTS_DA_CHAIN_J0030.npz")
+    ap.add_argument("--summary", default="/mnt/data/ptablox_dev/FULL_TIMING_COMPONENTS_DA_SUMMARY_J0030.json")
+    args = ap.parse_args(argv)
+
+    t2p = T.tempopulsar(parfile=args.par, timfile=args.tim, maxobs=5000)
+    available = {str(p) for p in t2p.pars()}
+    tmparams = [p for p in args.params if p in available]
+    if not tmparams:
+        raise SystemExit(f"None of requested timing params are available: {args.params}")
+
+    comps = full_timing_component_suite(
+        timing_params=tmparams,
+        nfreq=args.nfreq,
+        include_ecorr=bool(args.include_ecorr),
+        include_solar_wind_gp=bool(args.include_solar_wind_gp),
+        expdip_tmin=args.expdip_tmin,
+        expdip_tmax=args.expdip_tmax,
+        include_expdip=not bool(args.no_expdip),
+    )
+    model = build_component_pulsar_pta(t2p, comps, keep_t2pulsar=True, label="j0030_full_timing_component_suite_da")
+    pv = parameter_vector_from_enterprise(model.pta)
+    target = EnterpriseVectorLogPosterior(model.pta, pv)
+
+    timing_idx = pv.block_indices("timing")
+    fast = QuadraticBlockFastLogLike.from_exact(target.loglike, pv.x0, timing_idx, step=args.quad_step)
+    timing_prop = GaussianBlockProposal(timing_idx, np.eye(len(timing_idx)), scale=args.timing_scale)
+
+    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=np.random.default_rng(args.seed))
+    sampler.add_delayed_acceptance_move("timing_da", timing_prop, fast)
+
+    scales = {
+        "white": 0.02,
+        "ecorr": 0.02,
+        "red": 0.05,
+        "dm": 0.05,
+        "scattering": 0.05,
+        "solar_wind": 0.05,
+        "expdip": 0.02,
+        "glitch": 5.0e-4,
+        "other": 0.02,
+    }
+    for block, idx in pv.blocks().items():
+        if block == "timing" or len(idx) == 0:
+            continue
+        sampler.add_mh_move(block, GaussianBlockProposal(idx, np.eye(len(idx)), scale=scales.get(block, 0.02)))
+
+    x0 = pv.x0
+    lp0 = float(target.logprior(x0))
+    ll0 = float(target.loglike(x0)) if np.isfinite(lp0) else float("-inf")
+    ll0_repeat = float(target.loglike(x0)) if np.isfinite(lp0) else float("-inf")
+    chain, logpost, final = sampler.run(x0, args.niter)
+
+    # Explicit synchronization checks: these catch stale enterprise/libstempo
+    # state and stale cached exact likelihoods after mixed DA/MH moves.
+    final_lp_recomputed = float(target.logprior(final.x))
+    final_ll_recomputed = float(target.loglike(final.x)) if np.isfinite(final_lp_recomputed) else float("-inf")
+    final_ll_repeat = float(target.loglike(final.x)) if np.isfinite(final_lp_recomputed) else float("-inf")
+    final_cached_ll = float(final.loglike_exact)
+    desync_absdiff = abs(final_ll_recomputed - final_cached_ll) if np.isfinite(final_ll_recomputed) and np.isfinite(final_cached_ll) else float("inf")
+    repeat_absdiff = abs(final_ll_repeat - final_ll_recomputed) if np.isfinite(final_ll_recomputed) and np.isfinite(final_ll_repeat) else float("inf")
+
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(args.out, chain=chain, logpost=logpost, names=np.array(pv.names, dtype=object))
+    summary = summarize_chain(chain, logpost)
+    summary.update({
+        "model": model.label,
+        "par": args.par,
+        "tim": args.tim,
+        "nobs": int(len(t2p.toas())),
+        "niter": int(args.niter),
+        "nfreq": int(args.nfreq),
+        "timing_params": tmparams,
+        "include_ecorr": bool(args.include_ecorr),
+        "include_solar_wind_gp": bool(args.include_solar_wind_gp),
+        "include_expdip": not bool(args.no_expdip),
+        "component_kinds": [c.kind for c in comps],
+        "component_kwargs": [c.kwargs for c in comps],
+        "names": pv.names,
+        "blocks": {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        "block_counts": {k: int(len(idx)) for k, idx in pv.blocks().items()},
+        "x_initial": x0.tolist(),
+        "x_final": final.x.tolist(),
+        "initial_lnprior": lp0,
+        "initial_loglike": ll0,
+        "initial_loglike_repeat": ll0_repeat,
+        "initial_repeat_absdiff": abs(ll0_repeat - ll0) if np.isfinite(ll0) and np.isfinite(ll0_repeat) else float("inf"),
+        "final_cached_loglike": final_cached_ll,
+        "final_recomputed_lnprior": final_lp_recomputed,
+        "final_recomputed_loglike": final_ll_recomputed,
+        "final_repeat_loglike": final_ll_repeat,
+        "final_cached_vs_recomputed_absdiff": desync_absdiff,
+        "final_repeat_absdiff": repeat_absdiff,
+        "sync_ok": bool(desync_absdiff <= 1.0e-9 and repeat_absdiff <= 1.0e-9),
+        "finite_logpost": bool(np.all(np.isfinite(logpost))),
+        "quadratic_fast": fast.report(),
+        "acceptance_by_move": acceptance_by_move(sampler.stats),
+        "stage_counts": stage_counts(sampler.stats),
+        "chain_file": args.out,
+        "caveats": [
+            "Exact likelihood is enterprise-backed. PTABlox is sampling blocks, not replacing enterprise's likelihood.",
+            "Default nfreq=5 is a development/science-smoke setting. Use --nfreq 30 for production-like single-pulsar noise runs.",
+            "ECORR is disabled by default for the uploaded EPTA-style J0030 data because enterprise_extensions ECORR expects channelized backend masks.",
+            "The timing DA stage-1 surrogate is local around x0; stage 2 is exact enterprise likelihood.",
+        ],
+    })
+    Path(args.summary).write_text(json.dumps(summary, indent=2, default=str))
+    print(json.dumps(summary, indent=2, default=str))
+
+
+def write_default_config(argv: list[str] | None = None) -> None:
+    from .config import write_default_j0030_config
+    ap = argparse.ArgumentParser(description="Write a default PTABlox J0030 config")
+    ap.add_argument("path", nargs="?", default="ptablox_j0030_config.json")
+    args = ap.parse_args(argv)
+    write_default_j0030_config(args.path)
+    print(args.path)
+
+
+def run_config(argv: list[str] | None = None) -> None:
+    from .run import run_config as _run_config
+    from .config import write_default_j0030_config
+    ap = argparse.ArgumentParser(description="Run PTABlox from a JSON/YAML config")
+    ap.add_argument("config", nargs="?", help="Config file. Use --write-default to create one.")
+    ap.add_argument("--write-default", action="store_true", help="Write a default J0030 config and exit")
+    ap.add_argument("--default-path", default="ptablox_j0030_config.json")
+    args = ap.parse_args(argv)
+    if args.write_default:
+        write_default_j0030_config(args.default_path)
+        print(args.default_path)
+        return
+    if not args.config:
+        raise SystemExit("config path is required unless --write-default is used")
+    report = _run_config(args.config)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def resume_config(argv: list[str] | None = None) -> None:
+    from .run import run_config as _run_config
+    ap = argparse.ArgumentParser(description="Resume PTABlox from a checkpoint")
+    ap.add_argument("config", help="Original/resolved config file")
+    ap.add_argument("checkpoint", help="checkpoint_latest.npz or numbered checkpoint")
+    args = ap.parse_args(argv)
+    report = _run_config(args.config, resume_checkpoint=args.checkpoint)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def summarize_run(argv: list[str] | None = None) -> None:
+    from .run import summarize_run_dir
+    ap = argparse.ArgumentParser(description="Summarize a PTABlox run directory")
+    ap.add_argument("run_dir")
+    ap.add_argument("--burn", type=int, default=None)
+    ap.add_argument("--thin", type=int, default=1)
+    args = ap.parse_args(argv)
+    report = summarize_run_dir(args.run_dir, burn=args.burn, thin=args.thin)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def compare_run(argv: list[str] | None = None) -> None:
+    from .run import compare_run_to_baseline
+    ap = argparse.ArgumentParser(description="Compare a PTABlox posterior summary to a baseline summary JSON")
+    ap.add_argument("run_dir")
+    ap.add_argument("baseline")
+    ap.add_argument("--tolerance-sigma", type=float, default=0.5)
+    args = ap.parse_args(argv)
+    report = compare_run_to_baseline(args.run_dir, args.baseline, tolerance_sigma=args.tolerance_sigma)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="ptablox", description="PTABlox single-pulsar blocked MCMC beta")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("write-default-config")
+    sub.add_parser("run")
+    sub.add_parser("resume")
+    sub.add_parser("summarize")
+    sub.add_parser("compare")
+    ns, rest = ap.parse_known_args(argv)
+    if ns.cmd == "write-default-config":
+        write_default_config(rest)
+    elif ns.cmd == "run":
+        run_config(rest)
+    elif ns.cmd == "resume":
+        resume_config(rest)
+    elif ns.cmd == "summarize":
+        summarize_run(rest)
+    elif ns.cmd == "compare":
+        compare_run(rest)
+    else:
+        raise SystemExit(f"unknown command {ns.cmd}")

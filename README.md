@@ -1,0 +1,1 @@
+This is a repo to test and build an efficient MCMC sampler for pulsar timing. TempoNest exists but is finicky to deploy through arbitrary systems or even in containers. It is also challenging to read the code and understand what exactly is happening.

@@ -690,6 +690,59 @@ def compare_run(argv: list[str] | None = None) -> None:
     print(json.dumps(report, indent=2, default=str))
 
 
+
+def doctor(argv: list[str] | None = None) -> None:
+    """Report whether PTABlox runtime dependencies are importable."""
+    import os
+    import sys
+    import importlib
+
+    ap = argparse.ArgumentParser(description="Check PTABlox runtime dependencies")
+    ap.add_argument("--json", action="store_true", help="Emit JSON only")
+    args = ap.parse_args(argv)
+
+    checks = []
+    for mod in [
+        "numpy",
+        "scipy",
+        "astropy",
+        "enterprise",
+        "enterprise_extensions",
+        "libstempo",
+        "ptablox",
+    ]:
+        rec = {"module": mod, "ok": False, "file": None, "version": None, "error": None}
+        try:
+            m = importlib.import_module(mod)
+            rec["ok"] = True
+            rec["file"] = getattr(m, "__file__", None)
+            rec["version"] = getattr(m, "__version__", None)
+        except Exception as e:
+            rec["error"] = repr(e)
+        checks.append(rec)
+
+    report = {
+        "python": sys.version,
+        "executable": sys.executable,
+        "TEMPO2": os.environ.get("TEMPO2"),
+        "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH"),
+        "PATH": os.environ.get("PATH"),
+        "checks": checks,
+        "ok": all(c["ok"] for c in checks),
+        "notes": [
+            "enterprise-pulsar and enterprise-extensions are normal Python dependencies in PTABlox >=0.5.1.",
+            "libstempo remains an external compiled Tempo2-linked dependency unless installed with the optional [tempo2] extra.",
+        ],
+    }
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        print(json.dumps(report, indent=2, default=str))
+        if not report["ok"]:
+            missing = [c["module"] for c in checks if not c["ok"]]
+            raise SystemExit("missing/unimportable dependencies: " + ", ".join(missing))
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="ptablox", description="PTABlox single-pulsar blocked MCMC beta")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -698,6 +751,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("resume")
     sub.add_parser("summarize")
     sub.add_parser("compare")
+    sub.add_parser("doctor")
     ns, rest = ap.parse_known_args(argv)
     if ns.cmd == "write-default-config":
         write_default_config(rest)
@@ -709,5 +763,7 @@ def main(argv: list[str] | None = None) -> None:
         summarize_run(rest)
     elif ns.cmd == "compare":
         compare_run(rest)
+    elif ns.cmd == "doctor":
+        doctor(rest)
     else:
         raise SystemExit(f"unknown command {ns.cmd}")

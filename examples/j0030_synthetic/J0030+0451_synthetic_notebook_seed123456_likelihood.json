@@ -1,0 +1,14 @@
+{
+  "param_names": [
+    "J0030+0451_dm_gp_gamma",
+    "J0030+0451_dm_gp_log10_A",
+    "J0030+0451_efac",
+    "J0030+0451_red_noise_gamma",
+    "J0030+0451_red_noise_log10_A"
+  ],
+  "loglike": 16165.619086214552,
+  "lnprior": -9.63993858658688,
+  "nobs": 1400,
+  "tim": "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456.tim",
+  "par": "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456.par"
+}

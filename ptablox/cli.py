@@ -690,71 +690,20 @@ def compare_run(argv: list[str] | None = None) -> None:
     print(json.dumps(report, indent=2, default=str))
 
 
-
-def doctor(argv: list[str] | None = None) -> None:
-    """Report whether PTABlox runtime dependencies are importable."""
-    import os
-    import sys
-    import importlib
-
-    ap = argparse.ArgumentParser(description="Check PTABlox runtime dependencies")
-    ap.add_argument("--json", action="store_true", help="Emit JSON only")
-    args = ap.parse_args(argv)
-
-    checks = []
-    for mod in [
-        "numpy",
-        "scipy",
-        "astropy",
-        "enterprise",
-        "enterprise_extensions",
-        "libstempo",
-        "ptablox",
-    ]:
-        rec = {"module": mod, "ok": False, "file": None, "version": None, "error": None}
-        try:
-            m = importlib.import_module(mod)
-            rec["ok"] = True
-            rec["file"] = getattr(m, "__file__", None)
-            rec["version"] = getattr(m, "__version__", None)
-        except Exception as e:
-            rec["error"] = repr(e)
-        checks.append(rec)
-
-    report = {
-        "python": sys.version,
-        "executable": sys.executable,
-        "TEMPO2": os.environ.get("TEMPO2"),
-        "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH"),
-        "PATH": os.environ.get("PATH"),
-        "checks": checks,
-        "ok": all(c["ok"] for c in checks),
-        "notes": [
-            "enterprise-pulsar and enterprise-extensions are normal Python dependencies in PTABlox >=0.5.1.",
-            "libstempo remains an external compiled Tempo2-linked dependency unless installed with the optional [tempo2] extra.",
-        ],
-    }
-    if args.json:
-        print(json.dumps(report, indent=2, default=str))
-    else:
-        print(json.dumps(report, indent=2, default=str))
-        if not report["ok"]:
-            missing = [c["module"] for c in checks if not c["ok"]]
-            raise SystemExit("missing/unimportable dependencies: " + ", ".join(missing))
-
-
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="ptablox", description="PTABlox single-pulsar blocked MCMC beta")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("write-default-config")
+    sub.add_parser("make-config")
     sub.add_parser("run")
     sub.add_parser("resume")
     sub.add_parser("summarize")
     sub.add_parser("compare")
-    sub.add_parser("doctor")
     ns, rest = ap.parse_known_args(argv)
     if ns.cmd == "write-default-config":
         write_default_config(rest)
+    elif ns.cmd == "make-config":
+        make_config(rest)
     elif ns.cmd == "run":
         run_config(rest)
     elif ns.cmd == "resume":
@@ -763,7 +712,67 @@ def main(argv: list[str] | None = None) -> None:
         summarize_run(rest)
     elif ns.cmd == "compare":
         compare_run(rest)
-    elif ns.cmd == "doctor":
-        doctor(rest)
     else:
         raise SystemExit(f"unknown command {ns.cmd}")
+
+
+def _lookup_pulsar_dict_value(path: str | None, pulsar: str):
+    if not path:
+        return None
+    data = json.loads(Path(path).read_text())
+    # Support either {"J0030+0451": 10} or {"red_dict": {"J0030+0451": 10}} etc.
+    if pulsar in data:
+        return data[pulsar]
+    for key in ("red_dict", "dm_dict", "chrom_dict"):
+        if isinstance(data.get(key), dict) and pulsar in data[key]:
+            return data[key][pulsar]
+    return None
+
+
+def make_config(argv: list[str] | None = None) -> None:
+    """Write a generic single-pulsar config from par/tim/noise/frequency-bin files."""
+    from .config import make_single_pulsar_config, write_config
+
+    ap = argparse.ArgumentParser(description="Create a generic PTABlox single-pulsar config")
+    ap.add_argument("--pulsar", required=True, help="Pulsar name, e.g. J0030+0451")
+    ap.add_argument("--par", required=True, help="Path to .par file")
+    ap.add_argument("--tim", required=True, help="Path to .tim file")
+    ap.add_argument("--noise-json", required=True, help="Noise parameter JSON")
+    ap.add_argument("--freqbins-json", default=None, help="Combined JSON with red_dict/dm_dict/chrom_dict, or flat {red,dm,chrom}")
+    ap.add_argument("--red-dict-json", default=None, help="Separate DR2 red_dict JSON, e.g. {pulsar: nfreq}")
+    ap.add_argument("--dm-dict-json", default=None, help="Separate DR2 dm_dict JSON, e.g. {pulsar: nfreq or null}")
+    ap.add_argument("--chrom-dict-json", default=None, help="Separate DR2 chrom_dict JSON, e.g. {pulsar: nfreq or null}")
+    ap.add_argument("--red", default=None, help="Override red-noise Fourier bins; use 'none' to disable")
+    ap.add_argument("--dm", default=None, help="Override DM-GP Fourier bins; use 'none' to disable")
+    ap.add_argument("--chrom", default=None, help="Override chromatic/scattering Fourier bins; use 'none' to disable")
+    ap.add_argument("--timing-params", nargs="+", default=["F0", "F1"], help="Nonlinear timing params to sample")
+    ap.add_argument("--niter", type=int, default=10000)
+    ap.add_argument("--burn", type=int, default=2000)
+    ap.add_argument("--checkpoint-interval", type=int, default=500)
+    ap.add_argument("--seed", type=int, default=314159)
+    ap.add_argument("--outdir", default=None, help="Run output directory encoded into config")
+    ap.add_argument("--out", default="ptablox_single_pulsar.json", help="Config path to write")
+    args = ap.parse_args(argv)
+
+    red_value = args.red if args.red is not None else _lookup_pulsar_dict_value(args.red_dict_json, args.pulsar)
+    dm_value = args.dm if args.dm is not None else _lookup_pulsar_dict_value(args.dm_dict_json, args.pulsar)
+    chrom_value = args.chrom if args.chrom is not None else _lookup_pulsar_dict_value(args.chrom_dict_json, args.pulsar)
+
+    cfg = make_single_pulsar_config(
+        pulsar=args.pulsar,
+        par=args.par,
+        tim=args.tim,
+        noise_json=args.noise_json,
+        freqbins_json=args.freqbins_json,
+        red_nfreq=red_value,
+        dm_nfreq=dm_value,
+        chrom_nfreq=chrom_value,
+        outdir=args.outdir,
+        timing_params=args.timing_params,
+        niter=args.niter,
+        burn=args.burn,
+        checkpoint_interval=args.checkpoint_interval,
+        seed=args.seed,
+    )
+    write_config(cfg, args.out)
+    print(args.out)

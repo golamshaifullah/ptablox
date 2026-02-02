@@ -111,11 +111,217 @@ def build_full_timing_components_run(config: dict[str, Any]) -> BuiltRun:
     return BuiltRun(model=model, pv=pv, target=target, sampler=sampler, timing_fast=timing_fast, metadata=metadata)
 
 
+
+
+def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata: dict[str, Any]) -> BuiltRun:
+    """Shared v0.5 runner construction for an already-built enterprise model."""
+    from .enterprise.vector import EnterpriseVectorLogPosterior
+    from .likelihood.enterprise_fast import QuadraticBlockFastLogLike
+
+    sampler_cfg = config.get('sampler', {})
+    run_cfg = config.get('run', {})
+    base_target = EnterpriseVectorLogPosterior(model.pta, pv)
+    target = CountingTarget(base_target)
+    rng = np.random.default_rng(int(run_cfg.get('seed', 314159)))
+    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=rng)
+
+    timing_idx = pv.blocks().get('timing', np.asarray([], dtype=int))
+    timing_fast = None
+    if len(timing_idx):
+        timing_fast = QuadraticBlockFastLogLike.from_exact(
+            target.loglike,
+            pv.x0,
+            timing_idx,
+            step=float(sampler_cfg.get('quad_step', 1e-3)),
+        )
+        sampler.add_delayed_acceptance_move(
+            'timing_da',
+            GaussianBlockProposal(timing_idx, np.eye(len(timing_idx)), scale=float(sampler_cfg.get('timing_scale', 5e-4))),
+            timing_fast,
+        )
+
+    scales = dict(sampler_cfg.get('scales', {}))
+    defaults = {
+        'white': 0.02,
+        'ecorr': 0.02,
+        'red': 0.05,
+        'dm': 0.05,
+        'scattering': 0.05,
+        'solar_wind': 0.05,
+        'expdip': 0.02,
+        'glitch': 5e-4,
+        'other': 0.02,
+    }
+    for k, v in defaults.items():
+        scales.setdefault(k, v)
+    for block, idx in pv.blocks().items():
+        if block == 'timing' or len(idx) == 0:
+            continue
+        sampler.add_mh_move(block, GaussianBlockProposal(idx, np.eye(len(idx)), scale=float(scales.get(block, scales.get('other', 0.02)))))
+
+    metadata = dict(extra_metadata)
+    metadata.update({
+        'names': pv.names,
+        'blocks': {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
+        'initial_scales': proposal_scales(sampler),
+    })
+    return BuiltRun(model=model, pv=pv, target=target, sampler=sampler, timing_fast=timing_fast, metadata=metadata)
+
+
+def _none_or_int(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and value.lower() in {'none', 'null', 'off', 'false', ''}:
+        return None
+    return int(value)
+
+
+def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
+    """Build a single-pulsar enterprise-backed model from explicit component switches.
+
+    This is the DR2/noisefile-aware runner added after v0.5.0. It does not add
+    DM/chromatic/scattering/solar-wind/expdip unless the config explicitly
+    enables them. It also passes the provided noise JSON to enterprise as default
+    parameters and uses it as PTABlox's initial vector where matching parameters
+    exist.
+    """
+    import libstempo as T
+    from .enterprise.components import spec
+    from .enterprise.model_builder import build_component_pulsar_pta
+    from .parameters import parameter_vector_from_enterprise
+
+    data = config.get('data', {})
+    model_cfg = config.get('model', {})
+    comps_cfg = model_cfg.get('components', {})
+    par = data.get('par') or data.get('parfile')
+    tim = data.get('tim') or data.get('timfile')
+    if not par or not tim:
+        raise ValueError('config.data.par/config.data.tim are required')
+    maxobs = int(data.get('maxobs', 5000))
+    noise_json = data.get('noise_json') or data.get('noise')
+    default_params: dict[str, Any] = {}
+    if noise_json:
+        default_params = json.loads(Path(noise_json).read_text())
+
+    t2p = T.tempopulsar(parfile=par, timfile=tim, maxobs=maxobs)
+    available = {str(p) for p in t2p.pars()}
+
+    # Generic DR2/noisefile-aware frequency-bin support.  This means users do
+    # not need a PTABlox code patch per pulsar: red/dm/chromatic Fourier-bin
+    # counts can come from one combined JSON or from explicit config values.
+    pulsar_name = str(data.get('pulsar') or model_cfg.get('pulsar') or getattr(t2p, 'name', ''))
+    freqbins = {'red': None, 'dm': None, 'chrom': None}
+    if data.get('freqbins_json'):
+        try:
+            from .config import _read_freqbins
+            freqbins = _read_freqbins(data.get('freqbins_json'), pulsar_name)
+        except Exception as exc:
+            raise ValueError(f"Failed to read freqbins_json={data.get('freqbins_json')!r} for pulsar={pulsar_name!r}: {exc}") from exc
+
+    comps_cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in comps_cfg.items()}
+    if freqbins.get('red') is not None:
+        red_cfg = dict(comps_cfg.get('red', {}))
+        red_cfg.setdefault('enabled', True)
+        red_cfg.setdefault('nfreq', freqbins.get('red'))
+        comps_cfg['red'] = red_cfg
+    if freqbins.get('dm') is not None:
+        dm_cfg = dict(comps_cfg.get('dm', {}))
+        dm_cfg.setdefault('enabled', True)
+        dm_cfg.setdefault('nfreq', freqbins.get('dm'))
+        comps_cfg['dm'] = dm_cfg
+    if freqbins.get('chrom') is not None:
+        scat_cfg = dict(comps_cfg.get('scattering', comps_cfg.get('chromatic', {})))
+        scat_cfg.setdefault('enabled', True)
+        scat_cfg.setdefault('nfreq', freqbins.get('chrom'))
+        comps_cfg['scattering'] = scat_cfg
+
+    specs = []
+    nl = comps_cfg.get('nonlinear_timing', {})
+    if nl.get('enabled', True):
+        requested = list(nl.get('params', model_cfg.get('timing_params', ['F0', 'F1'])))
+        tmparams = [p for p in requested if p in available]
+        if not tmparams:
+            raise ValueError(f'None of requested timing parameters are available: {requested}')
+        specs.append(spec('nonlinear_timing', tmparam_list=tmparams))
+    else:
+        tmparams = []
+
+    linear = comps_cfg.get('linear_timing', {})
+    if linear.get('enabled', False):
+        specs.append(spec('timing', use_svd=bool(linear.get('use_svd', False))))
+
+    white = comps_cfg.get('white', {})
+    if white.get('enabled', True):
+        specs.append(spec(
+            'white',
+            vary=bool(white.get('vary', True)),
+            inc_ecorr=bool(white.get('ecorr', False)),
+            gp_ecorr=bool(white.get('gp_ecorr', True)),
+            tnequad=bool(white.get('tnequad_arg', False)),
+            select=str(white.get('select', 'backend')),
+        ))
+
+    red = comps_cfg.get('red', {})
+    red_nfreq = _none_or_int(red.get('nfreq', red.get('components', None)))
+    if red.get('enabled', red_nfreq is not None) and red_nfreq is not None:
+        specs.append(spec('rn', psd=red.get('psd', 'powerlaw'), prior=red.get('prior', 'log-uniform'), components=int(red_nfreq)))
+
+    dm = comps_cfg.get('dm', {})
+    dm_nfreq = _none_or_int(dm.get('nfreq', dm.get('components', None)))
+    if dm.get('enabled', dm_nfreq is not None) and dm_nfreq is not None:
+        specs.append(spec('dm', gp_kernel=dm.get('gp_kernel', 'diag'), psd=dm.get('psd', 'powerlaw'), prior=dm.get('prior', 'log-uniform'), components=int(dm_nfreq)))
+
+    scat = comps_cfg.get('scattering', comps_cfg.get('chromatic', {}))
+    scat_nfreq = _none_or_int(scat.get('nfreq', scat.get('components', None)))
+    if scat.get('enabled', scat_nfreq is not None) and scat_nfreq is not None:
+        specs.append(spec('scattering', gp_kernel=scat.get('gp_kernel', 'diag'), psd=scat.get('psd', 'powerlaw'), prior=scat.get('prior', 'log-uniform'), components=int(scat_nfreq), idx=int(scat.get('idx', 4)), name=str(scat.get('name', 'scattering'))))
+
+    sw = comps_cfg.get('solar_wind', {})
+    if sw.get('enabled', False):
+        specs.append(spec('solar_wind', include_swgp=bool(sw.get('include_swgp', False)), swgp_basis=sw.get('swgp_basis', 'powerlaw')))
+
+    exp = comps_cfg.get('expdip', comps_cfg.get('exponential_dip', {}))
+    if exp.get('enabled', False):
+        specs.append(spec('expdip', tmin=float(exp['tmin']), tmax=float(exp['tmax']), idx=int(exp.get('idx', 2)), sign=str(exp.get('sign', 'negative')), name=str(exp.get('name', 'dmexp'))))
+
+    if not specs:
+        raise ValueError('No model components enabled')
+
+    model = build_component_pulsar_pta(
+        t2p,
+        specs,
+        default_params=default_params,
+        keep_t2pulsar=True,
+        label=str(model_cfg.get('label', 'ptablox_component_config')),
+    )
+    pv = parameter_vector_from_enterprise(model.pta, initial_params=default_params)
+    metadata = {
+        'model_kind': model_cfg.get('kind', 'component_config'),
+        'par': par,
+        'tim': tim,
+        'noise_json': noise_json,
+        'nobs': int(len(t2p.toas())),
+        'pulsar': pulsar_name,
+        'freqbins_json': data.get('freqbins_json'),
+        'frequency_bins': {k: (None if v is None else int(v)) for k, v in freqbins.items()},
+        'component_kinds': [c.kind for c in specs],
+        'component_kwargs': [c.kwargs for c in specs],
+        'timing_params': tmparams,
+        'default_param_names': sorted(default_params.keys()),
+    }
+    return _build_sampler_from_model(config, model, pv, metadata)
+
 def build_run(config: dict[str, Any]) -> BuiltRun:
     kind = config.get('model', {}).get('kind', 'full_timing_components')
-    if kind != 'full_timing_components':
-        raise ValueError(f'Unsupported v0.5 model kind: {kind!r}. Supported: full_timing_components')
-    return build_full_timing_components_run(config)
+    if kind in {'full_timing_components'}:
+        return build_full_timing_components_run(config)
+    if kind in {'component_config', 'dr2_single_pulsar', 'j0030_dr2_redonly'}:
+        return build_component_config_run(config)
+    raise ValueError(
+        f'Unsupported v0.5.1 model kind: {kind!r}. Supported: '
+        'full_timing_components, component_config, dr2_single_pulsar, j0030_dr2_redonly'
+    )
 
 
 def proposal_scales(sampler: BlockedMetropolisWithinGibbs) -> dict[str, float]:

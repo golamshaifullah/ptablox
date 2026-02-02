@@ -157,3 +157,168 @@ def default_j0030_config() -> dict[str, Any]:
 
 def write_default_j0030_config(path: str | Path) -> None:
     write_config(default_j0030_config(), path)
+
+
+def _none_or_int_config(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and value.lower() in {'none', 'null', 'off', 'false', ''}:
+        return None
+    return int(value)
+
+
+def _read_freqbins(freqbins_json: str | Path | None, pulsar: str) -> dict[str, Any]:
+    """Read a DR2-style frequency-bin JSON for one pulsar.
+
+    Supported formats:
+
+    1. Combined file:
+       {"red_dict": {"J0030+0451": 10}, "dm_dict": {...}, "chrom_dict": {...}}
+
+    2. Flat one-pulsar file:
+       {"red": 10, "dm": null, "chrom": null}
+    """
+    if not freqbins_json:
+        return {'red': None, 'dm': None, 'chrom': None}
+    data = json.loads(Path(freqbins_json).read_text())
+    if 'red_dict' in data or 'dm_dict' in data or 'chrom_dict' in data:
+        return {
+            'red': data.get('red_dict', {}).get(pulsar),
+            'dm': data.get('dm_dict', {}).get(pulsar),
+            'chrom': data.get('chrom_dict', {}).get(pulsar),
+        }
+    return {
+        'red': data.get('red'),
+        'dm': data.get('dm'),
+        'chrom': data.get('chrom'),
+    }
+
+
+def make_single_pulsar_config(
+    *,
+    pulsar: str,
+    par: str,
+    tim: str,
+    noise_json: str,
+    freqbins_json: str | None = None,
+    red_nfreq: Any = None,
+    dm_nfreq: Any = None,
+    chrom_nfreq: Any = None,
+    outdir: str | None = None,
+    timing_params: list[str] | None = None,
+    niter: int = 10000,
+    burn: int = 2000,
+    checkpoint_interval: int = 500,
+    seed: int = 314159,
+) -> dict[str, Any]:
+    """Create a generic single-pulsar PTABlox config from DR2-style inputs.
+
+    This is intentionally not J0030-specific. Frequency-bin counts come from
+    either explicit red/dm/chrom values or from a DR2 combined freqbins JSON.
+    """
+    freq = _read_freqbins(freqbins_json, pulsar) if freqbins_json else {'red': red_nfreq, 'dm': dm_nfreq, 'chrom': chrom_nfreq}
+    if red_nfreq is not None:
+        freq['red'] = red_nfreq
+    if dm_nfreq is not None:
+        freq['dm'] = dm_nfreq
+    if chrom_nfreq is not None:
+        freq['chrom'] = chrom_nfreq
+    red = _none_or_int_config(freq.get('red'))
+    dm = _none_or_int_config(freq.get('dm'))
+    chrom = _none_or_int_config(freq.get('chrom'))
+    timing_params = list(timing_params or ['F0', 'F1'])
+    if outdir is None:
+        safe = pulsar.replace('+', 'p').replace('-', 'm')
+        outdir = f'./ptablox_runs/{safe}_single_pulsar'
+    return {
+        'run': {
+            'name': f'{pulsar}_single_pulsar',
+            'outdir': outdir,
+            'seed': int(seed),
+            'niter': int(niter),
+            'burn': int(burn),
+            'checkpoint_interval': int(checkpoint_interval),
+            'write_csv': True,
+        },
+        'data': {
+            'pulsar': pulsar,
+            'par': par,
+            'tim': tim,
+            'noise_json': noise_json,
+            'freqbins_json': freqbins_json,
+            'maxobs': 5000,
+        },
+        'model': {
+            'kind': 'dr2_single_pulsar',
+            'label': f'{pulsar}_dr2_single_pulsar',
+            'pulsar': pulsar,
+            'components': {
+                'nonlinear_timing': {
+                    'enabled': True,
+                    'params': timing_params,
+                },
+                'linear_timing': {
+                    'enabled': False,
+                },
+                'white': {
+                    'enabled': True,
+                    'vary': True,
+                    'efac': True,
+                    'tnequad': True,
+                    'ecorr': False,
+                    'select': 'backend',
+                },
+                'red': {
+                    'enabled': red is not None,
+                    'nfreq': red,
+                    'psd': 'powerlaw',
+                    'prior': 'log-uniform',
+                },
+                'dm': {
+                    'enabled': dm is not None,
+                    'nfreq': dm,
+                },
+                'scattering': {
+                    'enabled': chrom is not None,
+                    'nfreq': chrom,
+                    'idx': 4,
+                    'name': 'scattering',
+                },
+                'solar_wind': {
+                    'enabled': False,
+                },
+                'expdip': {
+                    'enabled': False,
+                },
+            },
+            'frequency_bins': {
+                'red': red,
+                'dm': dm,
+                'chrom': chrom,
+            },
+        },
+        'sampler': {
+            'timing_scale': 5e-4,
+            'quad_step': 1e-3,
+            'scales': {
+                'timing': 5e-4,
+                'white': 0.02,
+                'ecorr': 0.02,
+                'red': 0.05,
+                'dm': 0.05,
+                'scattering': 0.05,
+                'solar_wind': 0.05,
+                'expdip': 0.02,
+                'glitch': 5e-4,
+                'other': 0.02,
+            },
+            'adapt': {
+                'enabled': True,
+                'warmup': min(2000, max(0, int(niter) // 5)),
+                'target_acceptance': 0.30,
+                'window': 250,
+                'min_scale': 1e-6,
+                'max_scale': 1.0,
+            },
+        },
+    }

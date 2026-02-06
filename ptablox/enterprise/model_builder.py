@@ -79,6 +79,35 @@ def _enterprise_psr_from_t2(t2pulsar, prefer_real: bool = True, keep_t2pulsar: b
 def _simple_psr_from_t2(t2pulsar):
     return _enterprise_psr_from_t2(t2pulsar, prefer_real=False)
 
+
+def _with_enterprise_param_aliases(pta, params: dict[str, float] | None) -> dict[str, float]:
+    """Add harmless aliases so DR2 noisefiles initialise enterprise helper names.
+
+    enterprise_extensions white_noise_block may expose log10_t2equad while DR2
+    noisefiles use log10_tnequad.  Likewise RN components may be named rn_* in
+    noisefiles and red_noise_* by enterprise_extensions.  Keep original keys and
+    add matching aliases only when the PTA actually has such a parameter.
+    """
+    out = {} if params is None else dict(params)
+    try:
+        wanted = set(str(n) for n in pta.param_names)
+    except Exception:
+        wanted = set()
+    for key, val in list(out.items()):
+        candidates = []
+        if "_log10_tnequad" in key:
+            candidates.append(key.replace("_log10_tnequad", "_log10_t2equad"))
+        if "_log10_t2equad" in key:
+            candidates.append(key.replace("_log10_t2equad", "_log10_tnequad"))
+        if "_rn_" in key:
+            candidates.append(key.replace("_rn_", "_red_noise_"))
+        if "_red_noise_" in key:
+            candidates.append(key.replace("_red_noise_", "_rn_"))
+        for cand in candidates:
+            if not wanted or cand in wanted:
+                out.setdefault(cand, val)
+    return out
+
 def build_single_pulsar_rn_pta(
     t2pulsar,
     noise_json: str | Path,
@@ -224,6 +253,7 @@ def build_component_pulsar_pta(
     s = assemble_signal(components)
     pta = signal_base.PTA([s(psr)])
     if default_params:
+        default_params = _with_enterprise_param_aliases(pta, default_params)
         pta.set_default_params(default_params)
     return EnterpriseModel(
         pta=pta,

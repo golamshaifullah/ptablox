@@ -95,8 +95,6 @@ def check_enterprise_j0030(argv: list[str] | None = None) -> None:
         report["note"] = "EPTA backend-selected EFAC+TNEquad+RN constants from noise JSON."
     print(json.dumps(report, indent=2, default=str))
 
-if __name__ == "__main__":
-    smoke_j0030()
 
 SYNTH_PAR = "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456.par"
 SYNTH_TIM = "/mnt/data/j0030_synthetic/J0030+0451_synthetic_notebook_seed123456.tim"
@@ -641,6 +639,7 @@ def write_default_config(argv: list[str] | None = None) -> None:
 
 
 def run_config(argv: list[str] | None = None) -> None:
+    import contextlib, io
     from .run import run_config as _run_config
     from .config import write_default_j0030_config
     ap = argparse.ArgumentParser(description="Run PTABlox from a JSON/YAML config")
@@ -654,17 +653,26 @@ def run_config(argv: list[str] | None = None) -> None:
         return
     if not args.config:
         raise SystemExit("config path is required unless --write-default is used")
-    report = _run_config(args.config)
+    report, captured_out, captured_err = _capture_process_fds(lambda: _run_config(args.config))
+    if captured_out:
+        report.setdefault('captured_stdout', captured_out)
+    if captured_err:
+        report.setdefault('captured_stderr', captured_err)
     print(json.dumps(report, indent=2, default=str))
 
 
 def resume_config(argv: list[str] | None = None) -> None:
+    import contextlib, io
     from .run import run_config as _run_config
     ap = argparse.ArgumentParser(description="Resume PTABlox from a checkpoint")
     ap.add_argument("config", help="Original/resolved config file")
     ap.add_argument("checkpoint", help="checkpoint_latest.npz or numbered checkpoint")
     args = ap.parse_args(argv)
-    report = _run_config(args.config, resume_checkpoint=args.checkpoint)
+    report, captured_out, captured_err = _capture_process_fds(lambda: _run_config(args.config, resume_checkpoint=args.checkpoint))
+    if captured_out:
+        report.setdefault('captured_stdout', captured_out)
+    if captured_err:
+        report.setdefault('captured_stderr', captured_err)
     print(json.dumps(report, indent=2, default=str))
 
 
@@ -690,11 +698,196 @@ def compare_run(argv: list[str] | None = None) -> None:
     print(json.dumps(report, indent=2, default=str))
 
 
+
+
+def _capture_process_fds(func):
+    """Capture Python and C/C++ writes to stdout/stderr while func runs."""
+    import contextlib
+    import io
+    import os
+    import tempfile
+    py_out = io.StringIO(); py_err = io.StringIO()
+    with tempfile.TemporaryFile(mode='w+b') as fout, tempfile.TemporaryFile(mode='w+b') as ferr:
+        old1 = os.dup(1); old2 = os.dup(2)
+        try:
+            os.dup2(fout.fileno(), 1)
+            os.dup2(ferr.fileno(), 2)
+            with contextlib.redirect_stdout(py_out), contextlib.redirect_stderr(py_err):
+                result = func()
+            try:
+                os.fsync(1); os.fsync(2)
+            except Exception:
+                pass
+        finally:
+            os.dup2(old1, 1); os.dup2(old2, 2)
+            os.close(old1); os.close(old2)
+        fout.seek(0); ferr.seek(0)
+        c_out = fout.read().decode(errors='replace')
+        c_err = ferr.read().decode(errors='replace')
+    out = (py_out.getvalue() + c_out).strip()
+    err = (py_err.getvalue() + c_err).strip()
+    return result, out, err
+
+def _json_status(ok: bool, checks: list[dict], **extra):
+    return {"ok": bool(ok), "checks": checks, **extra}
+
+
+def doctor(argv: list[str] | None = None) -> None:
+    """Check PTABlox runtime dependencies and, optionally, one config file."""
+    import importlib
+    import os
+    import sys
+    import traceback
+    import contextlib
+    import io
+
+    from . import __version__
+
+    ap = argparse.ArgumentParser(description="Check PTABlox runtime and optional config/model health")
+    ap.add_argument("config", nargs="?", default=None, help="Optional PTABlox config to inspect")
+    ap.add_argument("--build-model", action="store_true", help="Build the enterprise model and evaluate x0")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, **info):
+        checks.append({"name": name, "ok": bool(ok), **info})
+
+    add("python", True, version=sys.version)
+    add("ptablox", True, version=__version__)
+
+    for modname in ["numpy", "scipy", "enterprise", "enterprise_extensions", "libstempo"]:
+        buf = io.StringIO(); err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                mod = importlib.import_module(modname)
+            info = {"file": getattr(mod, "__file__", None), "version": getattr(mod, "__version__", None)}
+            if buf.getvalue().strip():
+                info["captured_stdout"] = buf.getvalue().strip()
+            if err.getvalue().strip():
+                info["captured_stderr"] = err.getvalue().strip()
+            add(f"import:{modname}", True, **info)
+        except Exception as exc:
+            add(f"import:{modname}", False, error=f"{type(exc).__name__}: {exc}", captured_stdout=buf.getvalue().strip(), captured_stderr=err.getvalue().strip())
+
+    tempo2 = os.environ.get("TEMPO2")
+    add("env:TEMPO2", bool(tempo2), value=tempo2)
+    if tempo2:
+        pp = Path(tempo2)
+        add("path:TEMPO2", pp.exists(), path=str(pp))
+
+    if args.config:
+        try:
+            from .config import load_config
+            cfg = load_config(args.config)
+            data = cfg.get("data", {})
+            model = cfg.get("model", {})
+            run = cfg.get("run", {})
+            add("config:load", True, path=args.config)
+            for key in ["par", "tim", "noise_json", "freqbins_json"]:
+                val = data.get(key)
+                if val is None and key == "freqbins_json":
+                    add(f"config:data:{key}", True, value=None, note="optional")
+                else:
+                    add(f"config:data:{key}", bool(val) and Path(str(val)).exists(), value=val)
+            add("config:model_kind", bool(model.get("kind")), value=model.get("kind"))
+            add("config:outdir", bool(run.get("outdir")), value=run.get("outdir"))
+        except Exception as exc:
+            add("config:load", False, error=f"{type(exc).__name__}: {exc}")
+
+    if args.config and args.build_model:
+        try:
+            from .config import load_config
+            from .run import build_run
+            cfg = load_config(args.config)
+            built = build_run(cfg)
+            lp = float(built.target.logprior(built.pv.x0))
+            ll1 = float(built.target.loglike(built.pv.x0))
+            ll2 = float(built.target.loglike(built.pv.x0))
+            add("model:build", True, n_dim=len(built.pv.x0), n_params=len(built.pv.names), metadata=built.metadata)
+            add("model:x0_logprior_finite", bool(np.isfinite(lp)), value=lp)
+            add("model:x0_loglike_finite", bool(np.isfinite(ll1)), value=ll1)
+            add("model:loglike_repeat", abs(ll2 - ll1) < 1e-9, first=ll1, second=ll2, absdiff=abs(ll2 - ll1))
+        except Exception as exc:
+            add("model:build", False, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+
+    ok = all(c.get("ok", False) for c in checks)
+    report = _json_status(ok, checks)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if not ok:
+        raise SystemExit(1)
+
+
+def validate_config(argv: list[str] | None = None) -> None:
+    """Build a config, evaluate x0, optionally run a tiny smoke chain."""
+    import traceback
+    import contextlib
+    import io
+    from .config import load_config
+    from .run import build_run
+    from .diagnostics import acceptance_by_move, stage_counts
+
+    ap = argparse.ArgumentParser(description="Validate a PTABlox config without making science claims")
+    ap.add_argument("config", help="PTABlox config JSON/YAML")
+    ap.add_argument("--smoke-niter", type=int, default=0, help="Run this many sampler iterations after model validation")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+
+    checks: list[dict] = []
+    def add(name: str, ok: bool, **info):
+        checks.append({"name": name, "ok": bool(ok), **info})
+
+    captured_out = ''; captured_err = ''
+    try:
+        def _do_validate():
+            cfg = load_config(args.config)
+            built = build_run(cfg)
+            lp = float(built.target.logprior(built.pv.x0))
+            ll1 = float(built.target.loglike(built.pv.x0))
+            ll2 = float(built.target.loglike(built.pv.x0))
+            smoke_payload = None
+            if args.smoke_niter > 0:
+                chain, logpost, state = built.sampler.run(built.pv.x0, int(args.smoke_niter))
+                smoke_payload = (chain, logpost)
+            return cfg, built, lp, ll1, ll2, smoke_payload
+        (cfg, built, lp, ll1, ll2, smoke_payload), captured_out, captured_err = _capture_process_fds(_do_validate)
+        add("config:load", True, path=args.config)
+        add("model:build", True, n_dim=len(built.pv.x0), names=built.pv.names, metadata=built.metadata)
+        add("x0:logprior_finite", bool(np.isfinite(lp)), value=lp)
+        add("x0:loglike_finite", bool(np.isfinite(ll1)), value=ll1)
+        add("x0:loglike_repeat", abs(ll2 - ll1) < 1e-9, first=ll1, second=ll2, absdiff=abs(ll2 - ll1))
+        if smoke_payload is not None:
+            chain, logpost = smoke_payload
+            add("smoke:finite_logpost", bool(np.all(np.isfinite(logpost))), niter=int(args.smoke_niter), initial=float(logpost[0]), final=float(logpost[-1]))
+            add("smoke:chain_shape", True, shape=list(chain.shape))
+            add("smoke:acceptance", True, acceptance_by_move=acceptance_by_move(built.sampler.stats), stage_counts=stage_counts(built.sampler.stats))
+        if captured_out:
+            add("captured_stdout", True, text=captured_out)
+        if captured_err:
+            add("captured_stderr", True, text=captured_err)
+    except Exception as exc:
+        add("exception", False, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc(), captured_stdout=captured_out, captured_stderr=captured_err)
+
+    ok = all(c.get("ok", False) for c in checks)
+    report = _json_status(ok, checks)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if not ok:
+        raise SystemExit(1)
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="ptablox", description="PTABlox single-pulsar blocked MCMC beta")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("write-default-config")
     sub.add_parser("make-config")
+    sub.add_parser("doctor")
+    sub.add_parser("validate")
     sub.add_parser("run")
     sub.add_parser("resume")
     sub.add_parser("summarize")
@@ -704,6 +897,10 @@ def main(argv: list[str] | None = None) -> None:
         write_default_config(rest)
     elif ns.cmd == "make-config":
         make_config(rest)
+    elif ns.cmd == "doctor":
+        doctor(rest)
+    elif ns.cmd == "validate":
+        validate_config(rest)
     elif ns.cmd == "run":
         run_config(rest)
     elif ns.cmd == "resume":
@@ -776,3 +973,150 @@ def make_config(argv: list[str] | None = None) -> None:
     )
     write_config(cfg, args.out)
     print(args.out)
+
+
+if __name__ == "__main__":
+    main()
+
+
+# --- v0.6 generic workflow additions -------------------------------------------------
+
+def _config_component_plan(cfg: dict) -> dict:
+    """Return a lightweight, pulsar-agnostic model plan without building enterprise."""
+    data = cfg.get("data", {})
+    model = cfg.get("model", {})
+    comps = model.get("components", {})
+    pulsar = data.get("pulsar") or model.get("pulsar") or model.get("label") or "unknown"
+    enabled = {}
+    for name, val in comps.items():
+        if isinstance(val, dict):
+            enabled[name] = bool(val.get("enabled", False))
+        else:
+            enabled[name] = bool(val)
+    return {
+        "pulsar": pulsar,
+        "model_kind": model.get("kind"),
+        "label": model.get("label"),
+        "frequency_bins": model.get("frequency_bins", {}),
+        "enabled_components": enabled,
+        "timing_params": (comps.get("nonlinear_timing", {}) or {}).get("params", model.get("timing_params", [])),
+    }
+
+
+def audit_config(argv: list[str] | None = None) -> None:
+    """Audit a config and, optionally, the enterprise model it builds.
+
+    This is intentionally lightweight.  It checks file paths, noisefile keys,
+    frequency-bin interpretation, component switches, and optionally one exact
+    likelihood repeatability check.  It is not a convergence or science-validity
+    test.
+    """
+    import traceback
+    from .config import load_config
+
+    ap = argparse.ArgumentParser(description="Audit a PTABlox config and noisefile/frequency-bin interpretation")
+    ap.add_argument("config", help="PTABlox config JSON/YAML")
+    ap.add_argument("--build-model", action="store_true", help="Also build the enterprise model and evaluate x0 twice")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+
+    checks: list[dict] = []
+    def add(name: str, ok: bool, **info):
+        checks.append({"name": name, "ok": bool(ok), **info})
+
+    report_extra: dict = {}
+    try:
+        cfg = load_config(args.config)
+        add("config:load", True, path=args.config)
+        data = cfg.get("data", {})
+        model = cfg.get("model", {})
+        plan = _config_component_plan(cfg)
+        report_extra["plan"] = plan
+        pulsar = str(data.get("pulsar") or model.get("pulsar") or plan.get("pulsar") or "")
+        add("config:pulsar_present", bool(pulsar), value=pulsar)
+        for key in ["par", "tim", "noise_json"]:
+            val = data.get(key)
+            add(f"path:{key}", bool(val) and Path(str(val)).exists(), value=val)
+        fj = data.get("freqbins_json")
+        add("path:freqbins_json", True if not fj else Path(str(fj)).exists(), value=fj, optional=True)
+
+        # Noise key interpretation.
+        noise_json = data.get("noise_json")
+        if noise_json and Path(str(noise_json)).exists():
+            noise = json.loads(Path(str(noise_json)).read_text())
+            prefix = f"{pulsar}_" if pulsar else ""
+            matching = sorted(k for k in noise if k.startswith(prefix)) if prefix else []
+            rn_alias = [k for k in matching if k.endswith("_rn_log10_A") or k.endswith("_rn_gamma")]
+            dm_alias = [k for k in matching if "dm" in k.lower()]
+            add("noise:load", True, n_keys=len(noise), n_matching_pulsar_keys=len(matching), rn_alias_keys=sorted(rn_alias), dm_like_keys=sorted(dm_alias)[:20])
+            add("noise:pulsar_keys_present", len(matching) > 0, pulsar=pulsar)
+        else:
+            add("noise:load", False, error="noise_json missing or path does not exist")
+
+        # Frequency-bin interpretation from config; make-config already resolves it here.
+        fb = model.get("frequency_bins", {})
+        add("freqbins:resolved", isinstance(fb, dict), frequency_bins=fb)
+        comps = model.get("components", {})
+        for c in ["red", "dm", "scattering"]:
+            cv = comps.get(c, {}) if isinstance(comps.get(c, {}), dict) else {}
+            add(f"component:{c}", True, enabled=bool(cv.get("enabled", False)), nfreq=cv.get("nfreq"))
+        add("component:white", True, enabled=bool((comps.get("white", {}) or {}).get("enabled", False)))
+        add("component:nonlinear_timing", True, enabled=bool((comps.get("nonlinear_timing", {}) or {}).get("enabled", False)), params=(comps.get("nonlinear_timing", {}) or {}).get("params"))
+
+        if args.build_model:
+            try:
+                from .run import build_run
+                built = build_run(cfg)
+                lp = float(built.target.logprior(built.pv.x0))
+                ll1 = float(built.target.loglike(built.pv.x0))
+                ll2 = float(built.target.loglike(built.pv.x0))
+                add("model:build", True, n_dim=len(built.pv.x0), n_params=len(built.pv.names), metadata=built.metadata)
+                add("model:x0_logprior_finite", bool(np.isfinite(lp)), value=lp)
+                add("model:x0_loglike_finite", bool(np.isfinite(ll1)), value=ll1)
+                add("model:loglike_repeat", abs(ll2 - ll1) < 1e-9, first=ll1, second=ll2, absdiff=abs(ll2 - ll1))
+            except Exception as exc:
+                add("model:build", False, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+    except Exception as exc:
+        add("exception", False, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+
+    ok = all(c.get("ok", False) for c in checks)
+    report = _json_status(ok, checks)
+    report.update(report_extra)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if not ok:
+        raise SystemExit(1)
+
+
+# Override the earlier main with the v0.6 command surface.
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="ptablox", description="PTABlox single-pulsar blocked MCMC beta")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cmd in [
+        "write-default-config", "make-config", "doctor", "audit", "validate",
+        "run", "resume", "summarize", "compare"
+    ]:
+        sub.add_parser(cmd)
+    ns, rest = ap.parse_known_args(argv)
+    if ns.cmd == "write-default-config":
+        write_default_config(rest)
+    elif ns.cmd == "make-config":
+        make_config(rest)
+    elif ns.cmd == "doctor":
+        doctor(rest)
+    elif ns.cmd == "audit":
+        audit_config(rest)
+    elif ns.cmd == "validate":
+        validate_config(rest)
+    elif ns.cmd == "run":
+        run_config(rest)
+    elif ns.cmd == "resume":
+        resume_config(rest)
+    elif ns.cmd == "summarize":
+        summarize_run(rest)
+    elif ns.cmd == "compare":
+        compare_run(rest)
+    else:
+        raise SystemExit(f"unknown command {ns.cmd}")

@@ -304,7 +304,7 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
         'nobs': int(len(t2p.toas())),
         'pulsar': pulsar_name,
         'freqbins_json': data.get('freqbins_json'),
-        'frequency_bins': {k: (None if v is None else int(v)) for k, v in freqbins.items()},
+        'frequency_bins': model_cfg.get('frequency_bins', {k: (None if v is None else int(v)) for k, v in freqbins.items()}),
         'component_kinds': [c.kind for c in specs],
         'component_kwargs': [c.kwargs for c in specs],
         'timing_params': tmparams,
@@ -456,8 +456,8 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     burn = int(run_cfg.get('burn', max(0, chain.shape[0] // 5)))
     posterior = posterior_summary(chain, built.pv.names, burn=burn)
     diagnostics = {
-        'version_target': '0.5.0',
-        'status': 'single-pulsar science beta, not production 1.0',
+        'version_target': '0.6.0',
+        'status': 'single-pulsar beta; package-hygiene/generic workflow release, not production 1.0',
         'outdir': str(outdir),
         'niter_requested': niter,
         'niter_completed': int(chain.shape[0] - 1),
@@ -481,7 +481,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     }
     write_json(outdir / 'diagnostics.json', diagnostics)
     write_json(outdir / 'posterior_summary.json', {'burn': burn, 'posterior': posterior})
-    readme = f"""PTABlox run directory\n\nStatus: {diagnostics['status']}\nCompleted iterations: {diagnostics['niter_completed']}\nFinite log posterior: {diagnostics['finite_logpost']}\nSynchronization check: {diagnostics['sync_ok']}\n\nPrimary files:\n- config.resolved.json\n- chain.npz\n- chain.csv\n- diagnostics.json\n- posterior_summary.json\n- checkpoints/checkpoint_latest.npz\n\nThis is a v0.5.0 beta workflow. Use diagnostics and baseline comparison before scientific interpretation.\n"""
+    readme = f"""PTABlox run directory\n\nStatus: {diagnostics['status']}\nCompleted iterations: {diagnostics['niter_completed']}\nFinite log posterior: {diagnostics['finite_logpost']}\nSynchronization check: {diagnostics['sync_ok']}\n\nPrimary files:\n- config.resolved.json\n- chain.npz\n- chain.csv\n- diagnostics.json\n- posterior_summary.json\n- checkpoints/checkpoint_latest.npz\n\nThis is a v0.6.0 beta workflow. Use diagnostics and baseline comparison before scientific interpretation.\n"""
     (outdir / 'README_RUN.txt').write_text(readme)
     return diagnostics
 

@@ -198,6 +198,32 @@ def _vector_scalar_name(base_name: str, i: int) -> str:
     return f"{base_name}_{i}"
 
 
+
+def _initial_aliases(name: str) -> list[str]:
+    """Equivalent enterprise/noisefile names seen across enterprise helpers."""
+    aliases = [name]
+    if "_log10_t2equad" in name:
+        aliases.append(name.replace("_log10_t2equad", "_log10_tnequad"))
+    if "_log10_tnequad" in name:
+        aliases.append(name.replace("_log10_tnequad", "_log10_t2equad"))
+    if "_red_noise_" in name:
+        aliases.append(name.replace("_red_noise_", "_rn_"))
+    if "_rn_" in name:
+        aliases.append(name.replace("_rn_", "_red_noise_"))
+    # Preserve order and uniqueness.
+    out = []
+    for a in aliases:
+        if a not in out:
+            out.append(a)
+    return out
+
+
+def _get_initial(initial_params: dict, name: str, default):
+    for key in _initial_aliases(name):
+        if key in initial_params:
+            return initial_params[key]
+    return default
+
 def parameter_vector_from_enterprise(
     pta,
     *,
@@ -222,7 +248,7 @@ def parameter_vector_from_enterprise(
         lo, hi, mid = bounds_from_enterprise_parameter(par)
         size = _enterprise_param_size(par)
         if size <= 1:
-            init = float(initial_params.get(base, mid))
+            init = float(_get_initial(initial_params, base, mid))
             if not (lo <= init <= hi):
                 init = min(max(init, lo), hi)
             specs.append(ParameterSpec(name=base, lower=lo, upper=hi, initial=init, block=str(block_classifier(base))))
@@ -231,8 +257,8 @@ def parameter_vector_from_enterprise(
         init_arr = None if init_value is None else np.atleast_1d(np.asarray(init_value, dtype=float))
         for i in range(size):
             scalar_name = _vector_scalar_name(base, i)
-            if scalar_name in initial_params:
-                init = float(initial_params[scalar_name])
+            if _get_initial(initial_params, scalar_name, None) is not None:
+                init = float(_get_initial(initial_params, scalar_name, mid))
             elif init_arr is not None and i < init_arr.size:
                 init = float(init_arr[i])
             else:

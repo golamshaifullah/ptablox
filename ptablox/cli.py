@@ -1120,3 +1120,99 @@ def main(argv: list[str] | None = None) -> None:
         compare_run(rest)
     else:
         raise SystemExit(f"unknown command {ns.cmd}")
+
+# --- v0.6.1 plotting command -------------------------------------------------------
+
+def plot_run(argv: list[str] | None = None) -> None:
+    """Generate monitoring and paper-draft figures from a PTABlox run directory."""
+    from .plotting import make_all_plots
+
+    ap = argparse.ArgumentParser(description="Generate PTABlox monitoring and paper-draft plots")
+    ap.add_argument("run_dir", help="PTABlox run directory containing chain.npz")
+    ap.add_argument("--outdir", default=None, help="Figure output directory; default: RUN_DIR/figures")
+    ap.add_argument("--burn", type=int, default=0)
+    ap.add_argument("--thin", type=int, default=1)
+    ap.add_argument("--params", nargs="*", default=None, help="Exact names, substrings, or regexes to select parameters")
+    ap.add_argument("--max-trace-params", type=int, default=12)
+    ap.add_argument("--max-marginal-params", type=int, default=16)
+    ap.add_argument("--max-corner-params", type=int, default=6)
+    ap.add_argument("--format", dest="formats", action="append", default=None, help="Output format; repeatable. Default: png and pdf")
+    ap.add_argument("--dpi", type=int, default=220)
+    args = ap.parse_args(argv)
+
+    formats = args.formats if args.formats else ["png", "pdf"]
+    report = make_all_plots(
+        args.run_dir,
+        outdir=args.outdir,
+        burn=args.burn,
+        thin=args.thin,
+        params=args.params,
+        max_trace_params=args.max_trace_params,
+        max_marginal_params=args.max_marginal_params,
+        max_corner_params=args.max_corner_params,
+        formats=formats,
+        dpi=args.dpi,
+    )
+    print(json.dumps(report, indent=2, default=str))
+
+
+# Override command surface with v0.6.1 plotting.
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="ptablox", description="PTABlox single-pulsar blocked MCMC beta")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cmd in [
+        "write-default-config", "make-config", "doctor", "audit", "validate",
+        "run", "resume", "summarize", "compare", "plot"
+    ]:
+        sub.add_parser(cmd)
+    ns, rest = ap.parse_known_args(argv)
+    if ns.cmd == "write-default-config":
+        write_default_config(rest)
+    elif ns.cmd == "make-config":
+        make_config(rest)
+    elif ns.cmd == "doctor":
+        doctor(rest)
+    elif ns.cmd == "audit":
+        audit_config(rest)
+    elif ns.cmd == "validate":
+        validate_config(rest)
+    elif ns.cmd == "run":
+        run_config(rest)
+    elif ns.cmd == "resume":
+        resume_config(rest)
+    elif ns.cmd == "summarize":
+        summarize_run(rest)
+    elif ns.cmd == "compare":
+        compare_run(rest)
+    elif ns.cmd == "plot":
+        plot_run(rest)
+    else:
+        raise SystemExit(f"unknown command {ns.cmd}")
+
+# Override again so subcommand-specific --help is handled by the subcommand parser.
+def main(argv: list[str] | None = None) -> None:
+    import sys
+    if argv is None:
+        argv = sys.argv[1:]
+    commands = {
+        "write-default-config": write_default_config,
+        "make-config": make_config,
+        "doctor": doctor,
+        "audit": audit_config,
+        "validate": validate_config,
+        "run": run_config,
+        "resume": resume_config,
+        "summarize": summarize_run,
+        "compare": compare_run,
+        "plot": plot_run,
+    }
+    if not argv or argv[0] in {"-h", "--help"}:
+        print("PTABlox commands:")
+        for name in commands:
+            print(f"  {name}")
+        print("\nUse `ptablox COMMAND --help` for command-specific help.")
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd not in commands:
+        raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
+    commands[cmd](rest)

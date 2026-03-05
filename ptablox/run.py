@@ -394,7 +394,7 @@ def _load_checkpoint(path: str | Path) -> dict[str, Any]:
     return {k: d[k] for k in d.files}
 
 
-def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = None) -> dict[str, Any]:
+def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = None, *, progress: bool | None = None) -> dict[str, Any]:
     config = load_config(config_path)
     run_cfg = config.get('run', {})
     outdir = ensure_dir(run_cfg.get('outdir', '/mnt/data/ptablox_runs/run'))
@@ -403,6 +403,8 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     niter = int(run_cfg.get('niter', 1000))
     checkpoint_interval = int(run_cfg.get('checkpoint_interval', 100))
     write_csv = bool(run_cfg.get('write_csv', True))
+    if progress is None:
+        progress = bool(run_cfg.get('progress', True))
 
     if resume_checkpoint is not None:
         ck = _load_checkpoint(resume_checkpoint)
@@ -425,24 +427,51 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     start = time.time()
     remaining = max(0, niter - completed)
     current_x = x0
-    while remaining > 0:
-        chunk = min(checkpoint_interval, remaining)
-        local_chain, local_logpost, final = built.sampler.run(current_x, chunk, start_iter=completed)
-        if chain is None:
-            chain = local_chain
-            logpost = local_logpost
-        else:
-            chain = np.vstack([chain, local_chain[1:]])
-            logpost = np.concatenate([logpost, local_logpost[1:]])
-        completed += chunk
-        current_x = final.x.copy()
-        warmup = int(config.get('sampler', {}).get('adapt', {}).get('warmup', 0))
-        if completed <= warmup:
-            adapt_proposals_from_chain(built.sampler, chain, config)
-        save_checkpoint(outdir, chain, logpost, built.pv.names, built.sampler, config, built.metadata, completed)
-        remaining = max(0, niter - completed)
+    final = None
+    pbar = None
+    if progress and niter > 0:
+        try:
+            from tqdm.auto import tqdm
+            pbar = tqdm(total=niter, initial=min(completed, niter), unit='iter', desc='PTABlox', dynamic_ncols=True)
+        except Exception:
+            pbar = None
 
-    assert chain is not None and logpost is not None
+    if remaining == 0 and chain is not None and logpost is not None:
+        # Explicit no-op resume path: checkpoint has already reached target niter.
+        final = built.sampler.initial_state(current_x)
+    elif remaining == 0 and chain is None:
+        final = built.sampler.initial_state(current_x)
+        chain = final.x.reshape(1, -1)
+        logpost = np.array([final.logpost], dtype=float)
+
+    try:
+        while remaining > 0:
+            chunk = min(checkpoint_interval, remaining)
+            local_chain, local_logpost, final = built.sampler.run(current_x, chunk, start_iter=completed)
+            if chain is None:
+                chain = local_chain
+                logpost = local_logpost
+            else:
+                chain = np.vstack([chain, local_chain[1:]])
+                logpost = np.concatenate([logpost, local_logpost[1:]])
+            completed += chunk
+            current_x = final.x.copy()
+            warmup = int(config.get('sampler', {}).get('adapt', {}).get('warmup', 0))
+            if completed <= warmup:
+                adapt_proposals_from_chain(built.sampler, chain, config)
+            save_checkpoint(outdir, chain, logpost, built.pv.names, built.sampler, config, built.metadata, completed)
+            if pbar is not None:
+                pbar.update(chunk)
+                try:
+                    pbar.set_postfix(logpost=float(logpost[-1]))
+                except Exception:
+                    pass
+            remaining = max(0, niter - completed)
+    finally:
+        if pbar is not None:
+            pbar.close()
+
+    assert chain is not None and logpost is not None and final is not None
     write_chain_npz(outdir / 'chain.npz', chain, logpost, built.pv.names, config=config, metadata=built.metadata)
     if write_csv:
         write_chain_csv(outdir / 'chain.csv', chain, logpost, built.pv.names)
@@ -456,7 +485,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     burn = int(run_cfg.get('burn', max(0, chain.shape[0] // 5)))
     posterior = posterior_summary(chain, built.pv.names, burn=burn)
     diagnostics = {
-        'version_target': '0.6.0',
+        'version_target': '0.7.0',
         'status': 'single-pulsar beta; package-hygiene/generic workflow release, not production 1.0',
         'outdir': str(outdir),
         'niter_requested': niter,
@@ -481,7 +510,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     }
     write_json(outdir / 'diagnostics.json', diagnostics)
     write_json(outdir / 'posterior_summary.json', {'burn': burn, 'posterior': posterior})
-    readme = f"""PTABlox run directory\n\nStatus: {diagnostics['status']}\nCompleted iterations: {diagnostics['niter_completed']}\nFinite log posterior: {diagnostics['finite_logpost']}\nSynchronization check: {diagnostics['sync_ok']}\n\nPrimary files:\n- config.resolved.json\n- chain.npz\n- chain.csv\n- diagnostics.json\n- posterior_summary.json\n- checkpoints/checkpoint_latest.npz\n\nThis is a v0.6.0 beta workflow. Use diagnostics and baseline comparison before scientific interpretation.\n"""
+    readme = f"""PTABlox run directory\n\nStatus: {diagnostics['status']}\nCompleted iterations: {diagnostics['niter_completed']}\nFinite log posterior: {diagnostics['finite_logpost']}\nSynchronization check: {diagnostics['sync_ok']}\n\nPrimary files:\n- config.resolved.json\n- chain.npz\n- chain.csv\n- diagnostics.json\n- posterior_summary.json\n- checkpoints/checkpoint_latest.npz\n\nThis is a v0.7.0 beta workflow. Use diagnostics and baseline comparison before scientific interpretation.\n"""
     (outdir / 'README_RUN.txt').write_text(readme)
     return diagnostics
 

@@ -1216,3 +1216,145 @@ def main(argv: list[str] | None = None) -> None:
     if cmd not in commands:
         raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
     commands[cmd](rest)
+
+# --- v0.7.0 harness, benchmark, live monitor, and progress-aware run commands ------
+
+def run_config(argv: list[str] | None = None) -> None:
+    from .run import run_config as _run_config
+    from .config import write_default_j0030_config
+    ap = argparse.ArgumentParser(description="Run PTABlox from a JSON/YAML config")
+    ap.add_argument("config", nargs="?", help="Config file. Use --write-default to create one.")
+    ap.add_argument("--write-default", action="store_true", help="Write a default J0030 config and exit")
+    ap.add_argument("--default-path", default="ptablox_j0030_config.json")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bar")
+    ap.add_argument("--capture", action="store_true", help="Capture C/Python stdout/stderr into the final JSON report")
+    args = ap.parse_args(argv)
+    if args.write_default:
+        write_default_j0030_config(args.default_path)
+        print(args.default_path)
+        return
+    if not args.config:
+        raise SystemExit("config path is required unless --write-default is used")
+    if args.capture:
+        report, captured_out, captured_err = _capture_process_fds(lambda: _run_config(args.config, progress=not args.no_progress))
+        if captured_out:
+            report.setdefault('captured_stdout', captured_out)
+        if captured_err:
+            report.setdefault('captured_stderr', captured_err)
+    else:
+        report = _run_config(args.config, progress=not args.no_progress)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def resume_config(argv: list[str] | None = None) -> None:
+    from .run import run_config as _run_config
+    ap = argparse.ArgumentParser(description="Resume PTABlox from a checkpoint")
+    ap.add_argument("config", help="Original/resolved config file")
+    ap.add_argument("checkpoint", help="checkpoint_latest.npz or numbered checkpoint")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bar")
+    ap.add_argument("--capture", action="store_true", help="Capture C/Python stdout/stderr into the final JSON report")
+    args = ap.parse_args(argv)
+    if args.capture:
+        report, captured_out, captured_err = _capture_process_fds(lambda: _run_config(args.config, resume_checkpoint=args.checkpoint, progress=not args.no_progress))
+        if captured_out:
+            report.setdefault('captured_stdout', captured_out)
+        if captured_err:
+            report.setdefault('captured_stderr', captured_err)
+    else:
+        report = _run_config(args.config, resume_checkpoint=args.checkpoint, progress=not args.no_progress)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def selftest_cmd(argv: list[str] | None = None) -> None:
+    from .harness import run_selftest
+    ap = argparse.ArgumentParser(description="Run fast PTABlox algorithmic/package self-tests")
+    ap.add_argument("--outdir", default="ptablox_selftest", help="Directory for selftest artifacts")
+    ap.add_argument("--no-plots", action="store_true", help="Skip plotting smoke test")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+    report = run_selftest(outdir=args.outdir, include_plots=not args.no_plots)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("ok", False):
+        raise SystemExit(1)
+
+
+def benchmark_cmd(argv: list[str] | None = None) -> None:
+    from .harness import benchmark_config, benchmark_synthetic
+    ap = argparse.ArgumentParser(description="Benchmark PTABlox likelihood and sampler cost")
+    ap.add_argument("config", nargs="?", default=None, help="Optional config. Omit for synthetic benchmark.")
+    ap.add_argument("--nlike", type=int, default=100)
+    ap.add_argument("--niter", type=int, default=100)
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+    if args.config:
+        report = benchmark_config(args.config, nlike=args.nlike, niter=args.niter)
+    else:
+        report = benchmark_synthetic(nlike=args.nlike, niter=args.niter)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+
+
+def monitor_run(argv: list[str] | None = None) -> None:
+    from .monitoring import monitor_loop
+    ap = argparse.ArgumentParser(description="Generate live monitoring plots from chain.npz or checkpoint_latest.npz")
+    ap.add_argument("run_dir")
+    ap.add_argument("--outdir", default=None, help="Default: RUN_DIR/live_figures")
+    ap.add_argument("--interval", type=float, default=60.0, help="Refresh interval in seconds")
+    ap.add_argument("--once", action="store_true", help="Generate one live snapshot and exit")
+    ap.add_argument("--stop-when-chain-exists", action="store_true", help="Exit after a completed chain.npz is present")
+    ap.add_argument("--burn", type=int, default=0)
+    ap.add_argument("--thin", type=int, default=1)
+    ap.add_argument("--params", nargs="*", default=None)
+    ap.add_argument("--format", dest="formats", action="append", default=None)
+    ap.add_argument("--dpi", type=int, default=140)
+    args = ap.parse_args(argv)
+    report = monitor_loop(
+        args.run_dir,
+        interval=args.interval,
+        once=args.once,
+        stop_when_chain_exists=args.stop_when_chain_exists,
+        outdir=args.outdir,
+        burn=args.burn,
+        thin=args.thin,
+        params=args.params,
+        formats=args.formats if args.formats else ("png",),
+        dpi=args.dpi,
+    )
+    print(json.dumps(report, indent=2, default=str))
+
+
+# Final v0.7.0 command surface.
+def main(argv: list[str] | None = None) -> None:
+    import sys
+    if argv is None:
+        argv = sys.argv[1:]
+    commands = {
+        "write-default-config": write_default_config,
+        "make-config": make_config,
+        "doctor": doctor,
+        "audit": audit_config,
+        "validate": validate_config,
+        "run": run_config,
+        "resume": resume_config,
+        "summarize": summarize_run,
+        "compare": compare_run,
+        "plot": plot_run,
+        "monitor": monitor_run,
+        "selftest": selftest_cmd,
+        "benchmark": benchmark_cmd,
+    }
+    if not argv or argv[0] in {"-h", "--help"}:
+        print("PTABlox commands:")
+        for name in commands:
+            print(f"  {name}")
+        print("\nUse `ptablox COMMAND --help` for command-specific help.")
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd not in commands:
+        raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
+    commands[cmd](rest)

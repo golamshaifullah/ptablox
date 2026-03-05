@@ -50,12 +50,22 @@ def _read_json(path: Path) -> dict[str, Any]:
         return {}
 
 
-def load_plot_data(run_dir: str | Path) -> PlotData:
-    """Load PTABlox chain, log posterior, names and optional diagnostics from a run directory."""
+def load_plot_data(run_dir: str | Path, allow_checkpoint: bool = False) -> PlotData:
+    """Load PTABlox chain/log posterior/names from a completed run or latest checkpoint.
+
+    Completed runs use ``RUN_DIR/chain.npz``.  Live monitoring uses
+    ``RUN_DIR/checkpoints/checkpoint_latest.npz`` before the final chain exists.
+    """
     run_dir = Path(run_dir)
     chain_file = run_dir / "chain.npz"
+    source = "chain.npz"
     if not chain_file.exists():
-        raise FileNotFoundError(f"Missing PTABlox chain file: {chain_file}")
+        ck = run_dir / "checkpoints" / "checkpoint_latest.npz"
+        if allow_checkpoint and ck.exists():
+            chain_file = ck
+            source = "checkpoint_latest.npz"
+        else:
+            raise FileNotFoundError(f"Missing PTABlox chain file: {chain_file}")
     z = np.load(chain_file, allow_pickle=True)
     if "chain" not in z or "logpost" not in z or "names" not in z:
         raise ValueError(f"{chain_file} must contain chain, logpost, and names arrays")
@@ -68,12 +78,17 @@ def load_plot_data(run_dir: str | Path) -> PlotData:
         raise ValueError(f"logpost must be 1D with same length as chain; got {logpost.shape} vs {chain.shape}")
     if len(names) != chain.shape[1]:
         raise ValueError(f"names length {len(names)} does not match chain dimension {chain.shape[1]}")
+    diagnostics = _read_json(run_dir / "diagnostics.json")
+    if not diagnostics:
+        diagnostics = {"source": source}
+    else:
+        diagnostics.setdefault("source", source)
     return PlotData(
         run_dir=run_dir,
         chain=chain,
         logpost=logpost,
         names=names,
-        diagnostics=_read_json(run_dir / "diagnostics.json"),
+        diagnostics=diagnostics,
         posterior_summary=_read_json(run_dir / "posterior_summary.json"),
     )
 
@@ -322,8 +337,9 @@ def make_all_plots(
     max_corner_params: int = 6,
     formats: Iterable[str] = ("png", "pdf"),
     dpi: int = 220,
+    allow_checkpoint: bool = False,
 ) -> dict[str, Any]:
-    data = load_plot_data(run_dir)
+    data = load_plot_data(run_dir, allow_checkpoint=allow_checkpoint)
     outdir = Path(outdir) if outdir else data.run_dir / "figures"
     outdir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, Any] = {

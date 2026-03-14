@@ -79,6 +79,86 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     return root
 
 
+
+def normalize_config(data: dict[str, Any], *, base_path: str | Path | None = None) -> dict[str, Any]:
+    """Normalize compact/user configs into the canonical PTABlox config schema.
+
+    Accepted compact shape::
+
+        {
+          "pulsar": {"name": "J0030+0451", "parfile": "...", "timfile": "...", "noise_json": "..."},
+          "frequency_bins": {"red": 10, "dm": null, "chrom": null},
+          "scales": {"timing": 0.002, "white": 0.02, "red": 0.2},
+          "run": {"niter": 1000, "outdir": "..."}
+        }
+
+    Canonical configs pass through with light defaults.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("Config root must be a mapping")
+    # Already canonical enough.
+    if any(k in data for k in ("data", "model", "sampler")):
+        data.setdefault('run', {})
+        data.setdefault('data', {})
+        data.setdefault('model', {})
+        data.setdefault('sampler', {})
+        return data
+
+    pulsar_block = data.get('pulsar')
+    if not isinstance(pulsar_block, dict):
+        data.setdefault('run', {})
+        data.setdefault('data', {})
+        data.setdefault('model', {})
+        data.setdefault('sampler', {})
+        return data
+
+    par = pulsar_block.get('par') or pulsar_block.get('parfile')
+    tim = pulsar_block.get('tim') or pulsar_block.get('timfile')
+    noise = pulsar_block.get('noise_json') or pulsar_block.get('noise')
+    name = pulsar_block.get('name') or pulsar_block.get('pulsar')
+    if not name:
+        # Infer from par/tim parent/name if possible; users should still prefer --pulsar/make-config.
+        src = str(par or tim or 'single_pulsar')
+        name = Path(src).stem.split('_')[0]
+    freq = data.get('frequency_bins', {}) or {}
+    red = data.get('red', freq.get('red'))
+    dm = data.get('dm', freq.get('dm'))
+    chrom = data.get('chrom', freq.get('chrom'))
+    run = data.get('run', {}) or {}
+    timing_params = data.get('timing_params') or data.get('timing') or ['F0', 'F1']
+    if isinstance(timing_params, str):
+        timing_params = timing_params.replace(',', ' ').split()
+    cfg = make_single_pulsar_config(
+        pulsar=str(name),
+        par=str(par),
+        tim=str(tim),
+        noise_json=str(noise),
+        freqbins_json=pulsar_block.get('freqbins_json') or data.get('freqbins_json'),
+        red_nfreq=red,
+        dm_nfreq=dm,
+        chrom_nfreq=chrom,
+        outdir=run.get('outdir'),
+        timing_params=list(timing_params),
+        niter=int(run.get('niter', data.get('niter', 10000))),
+        burn=int(run.get('burn', data.get('burn', 2000))),
+        checkpoint_interval=int(run.get('checkpoint_interval', data.get('checkpoint_interval', 500))),
+        seed=int(run.get('seed', data.get('seed', 314159))),
+    )
+    # Overlay compact scales.
+    scales = data.get('scales', {}) or {}
+    if isinstance(scales, dict):
+        cfg['sampler']['scales'].update(scales)
+        if 'timing' in scales:
+            cfg['sampler']['timing_scale'] = scales['timing']
+    # Overlay explicit sampler/run blocks last.
+    if isinstance(data.get('sampler'), dict):
+        cfg['sampler'].update(data['sampler'])
+        if isinstance(data['sampler'].get('scales'), dict):
+            cfg['sampler'].setdefault('scales', {}).update(data['sampler']['scales'])
+    if isinstance(run, dict):
+        cfg['run'].update(run)
+    return cfg
+
 def load_config(path: str | Path) -> dict[str, Any]:
     path = Path(path)
     text = path.read_text()
@@ -92,6 +172,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
             data = _parse_simple_yaml(text)
     if not isinstance(data, dict):
         raise ValueError(f"Config root must be a mapping: {path}")
+    data = normalize_config(data, base_path=path.parent)
     data.setdefault('run', {})
     data.setdefault('data', {})
     data.setdefault('model', {})

@@ -1358,3 +1358,286 @@ def main(argv: list[str] | None = None) -> None:
     if cmd not in commands:
         raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
     commands[cmd](rest)
+
+# --- v0.8.0 consolidated command fixes -----------------------------------------
+
+def audit_config(argv: list[str] | None = None) -> None:
+    """Fail-fast audit with clear path/JSON errors before enterprise build."""
+    import traceback
+    from .config import load_config
+
+    ap = argparse.ArgumentParser(description="Audit a PTABlox config and noisefile/frequency-bin interpretation")
+    ap.add_argument("config", help="PTABlox config JSON/YAML; compact configs are accepted in v0.8")
+    ap.add_argument("--build-model", action="store_true", help="Also build the enterprise model and evaluate x0 twice")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+
+    checks: list[dict] = []
+    def add(name: str, ok: bool, **info):
+        checks.append({"name": name, "ok": bool(ok), **info})
+
+    report_extra: dict = {}
+    cfg = None
+    fatal = False
+    try:
+        cfg = load_config(args.config)
+        add("config:load", True, path=args.config)
+        data = cfg.get("data", {})
+        model = cfg.get("model", {})
+        plan = _config_component_plan(cfg)
+        report_extra["plan"] = plan
+        pulsar = str(data.get("pulsar") or model.get("pulsar") or plan.get("pulsar") or "")
+        add("config:pulsar_present", bool(pulsar), value=pulsar)
+        if not pulsar:
+            fatal = True
+        for key in ["par", "tim", "noise_json"]:
+            val = data.get(key)
+            ok = bool(val) and Path(str(val)).exists()
+            add(f"path:{key}", ok, value=val)
+            if not ok:
+                fatal = True
+        fj = data.get("freqbins_json")
+        ok_fj = True if not fj else Path(str(fj)).exists()
+        add("path:freqbins_json", ok_fj, value=fj, optional=True)
+        if not ok_fj:
+            fatal = True
+
+        noise_json = data.get("noise_json")
+        if not fatal and noise_json:
+            try:
+                noise_text = Path(str(noise_json)).read_text()
+                noise = json.loads(noise_text)
+                if not isinstance(noise, dict):
+                    raise ValueError("noise JSON root is not an object")
+                prefix = f"{pulsar}_" if pulsar else ""
+                matching = sorted(k for k in noise if str(k).startswith(prefix)) if prefix else []
+                rn_alias = [k for k in matching if str(k).endswith("_rn_log10_A") or str(k).endswith("_rn_gamma")]
+                dm_alias = [k for k in matching if "dm" in str(k).lower()]
+                add("noise:load", True, n_keys=len(noise), n_matching_pulsar_keys=len(matching), rn_alias_keys=sorted(rn_alias), dm_like_keys=sorted(dm_alias)[:20])
+                add("noise:pulsar_keys_present", len(matching) > 0, pulsar=pulsar)
+            except Exception as exc:
+                add("noise:load", False, path=noise_json, error=f"{type(exc).__name__}: {exc}")
+                fatal = True
+
+        fb = model.get("frequency_bins", {})
+        add("freqbins:resolved", isinstance(fb, dict), frequency_bins=fb)
+        comps = model.get("components", {})
+        for c in ["red", "dm", "scattering"]:
+            cv = comps.get(c, {}) if isinstance(comps.get(c, {}), dict) else {}
+            add(f"component:{c}", True, enabled=bool(cv.get("enabled", False)), nfreq=cv.get("nfreq"))
+        add("component:white", True, enabled=bool((comps.get("white", {}) or {}).get("enabled", False)))
+        add("component:nonlinear_timing", True, enabled=bool((comps.get("nonlinear_timing", {}) or {}).get("enabled", False)), params=(comps.get("nonlinear_timing", {}) or {}).get("params"))
+
+        if fatal:
+            add("audit:fail_fast", False, reason="Required path/config/noise checks failed; skipped model build.")
+        elif args.build_model:
+            try:
+                from .run import build_run
+                built = build_run(cfg)
+                lp = float(built.target.logprior(built.pv.x0))
+                ll1 = float(built.target.loglike(built.pv.x0))
+                ll2 = float(built.target.loglike(built.pv.x0))
+                add("model:build", True, n_dim=len(built.pv.x0), n_params=len(built.pv.names), metadata=built.metadata)
+                add("model:x0_logprior_finite", bool(np.isfinite(lp)), value=lp)
+                add("model:x0_loglike_finite", bool(np.isfinite(ll1)), value=ll1)
+                add("model:loglike_repeat", abs(ll2 - ll1) < 1e-9, first=ll1, second=ll2, absdiff=abs(ll2 - ll1))
+            except Exception as exc:
+                add("model:build", False, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+    except Exception as exc:
+        add("config:load", False, path=args.config, error=f"{type(exc).__name__}: {exc}", traceback=traceback.format_exc())
+
+    ok = all(c.get("ok", False) for c in checks)
+    report = _json_status(ok, checks)
+    report.update(report_extra)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if not ok:
+        raise SystemExit(1)
+
+
+def run_config(argv: list[str] | None = None) -> None:
+    from .run import run_config as _run_config
+    from .config import write_default_j0030_config
+    ap = argparse.ArgumentParser(description="Run PTABlox from a JSON/YAML config")
+    ap.add_argument("config", nargs="?", help="Config file. Use --write-default to create one.")
+    ap.add_argument("--write-default", action="store_true", help="Write a default J0030 config and exit")
+    ap.add_argument("--default-path", default="ptablox_j0030_config.json")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bar")
+    ap.add_argument("--capture", action="store_true", help="Capture C/Python stdout/stderr into the final JSON report")
+    args = ap.parse_args(argv)
+    if args.write_default:
+        write_default_j0030_config(args.default_path)
+        print(args.default_path)
+        return
+    if not args.config:
+        raise SystemExit("config path is required unless --write-default is used")
+    fn = lambda: _run_config(args.config, progress=not args.no_progress)
+    if args.capture:
+        report, captured_out, captured_err = _capture_process_fds(fn)
+        if captured_out:
+            report.setdefault("captured_stdout", captured_out)
+        if captured_err:
+            report.setdefault("captured_stderr", captured_err)
+    else:
+        report = fn()
+    print(json.dumps(report, indent=2, default=str))
+
+
+def resume_config(argv: list[str] | None = None) -> None:
+    from .run import run_config as _run_config
+    ap = argparse.ArgumentParser(description="Resume PTABlox from a checkpoint")
+    ap.add_argument("config", help="Original/resolved config file")
+    ap.add_argument("checkpoint", help="checkpoint_latest.npz or numbered checkpoint")
+    ap.add_argument("--extra", type=int, default=None, help="Run this many additional iterations beyond the checkpoint")
+    ap.add_argument("--target-niter", type=int, default=None, help="Resume until this absolute total iteration count")
+    ap.add_argument("--no-progress", action="store_true", help="Disable live tqdm progress bar")
+    ap.add_argument("--capture", action="store_true", help="Capture C/Python stdout/stderr into the final JSON report")
+    args = ap.parse_args(argv)
+    if args.extra is not None and args.target_niter is not None:
+        raise SystemExit("Use only one of --extra or --target-niter")
+    fn = lambda: _run_config(args.config, resume_checkpoint=args.checkpoint, progress=not args.no_progress, extra_niter=args.extra, target_niter=args.target_niter)
+    if args.capture:
+        report, captured_out, captured_err = _capture_process_fds(fn)
+        if captured_out:
+            report.setdefault("captured_stdout", captured_out)
+        if captured_err:
+            report.setdefault("captured_stderr", captured_err)
+    else:
+        report = fn()
+    if report.get("no_op_resume"):
+        report.setdefault("message", "Checkpoint already reached the requested target niter. Use --extra N or --target-niter M to continue.")
+    print(json.dumps(report, indent=2, default=str))
+
+
+def benchmark_cmd(argv: list[str] | None = None) -> None:
+    from .harness import benchmark_config, benchmark_synthetic
+    import sys
+    ap = argparse.ArgumentParser(description="Benchmark PTABlox likelihood and sampler cost")
+    ap.add_argument("config", nargs="?", default=None, help="Optional config. Omit for synthetic benchmark.")
+    ap.add_argument("--nlike", type=int, default=100)
+    ap.add_argument("--niter", type=int, default=100)
+    ap.add_argument("--no-progress", action="store_true", help="Disable tqdm progress during sampler benchmark")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+    progress = (not args.no_progress) and bool(getattr(sys.stderr, "isatty", lambda: False)())
+    if args.config:
+        report = benchmark_config(args.config, nlike=args.nlike, niter=args.niter, progress=progress)
+    else:
+        report = benchmark_synthetic(nlike=args.nlike, niter=args.niter, progress=progress)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+
+
+def plot_run(argv: list[str] | None = None) -> None:
+    from .plotting import make_all_plots
+    ap = argparse.ArgumentParser(description="Generate PTABlox monitoring and paper-draft plots from a run directory")
+    ap.add_argument("run_dir")
+    ap.add_argument("--outdir", default=None, help="Default: RUN_DIR/figures")
+    ap.add_argument("--burn", type=int, default=0)
+    ap.add_argument("--thin", type=int, default=1)
+    ap.add_argument("--params", nargs="*", default=None, help="Exact names, display aliases, block names, regexes, or substrings. Examples: F0 F1 red timing")
+    ap.add_argument("--format", dest="formats", action="append", default=None, help="png/pdf/svg. Repeatable.")
+    ap.add_argument("--max-trace-params", type=int, default=12)
+    ap.add_argument("--max-marginal-params", type=int, default=16)
+    ap.add_argument("--max-corner-params", type=int, default=6)
+    ap.add_argument("--no-all-trace-pages", action="store_true", help="Do not emit all-parameter trace pages")
+    ap.add_argument("--dpi", type=int, default=220)
+    args = ap.parse_args(argv)
+    report = make_all_plots(
+        args.run_dir,
+        outdir=args.outdir,
+        burn=args.burn,
+        thin=args.thin,
+        params=args.params,
+        max_trace_params=args.max_trace_params,
+        max_marginal_params=args.max_marginal_params,
+        max_corner_params=args.max_corner_params,
+        formats=args.formats if args.formats else ("png", "pdf"),
+        dpi=args.dpi,
+        all_trace_pages=not args.no_all_trace_pages,
+    )
+    print(json.dumps(report, indent=2, default=str))
+
+
+def diagnose_cmd(argv: list[str] | None = None) -> None:
+    from .diagnose import diagnose_run_dir
+    ap = argparse.ArgumentParser(description="Diagnose a completed PTABlox run for burn-in, ESS, acceptance, DA filtering, and metadata problems")
+    ap.add_argument("run_dir")
+    ap.add_argument("--burn", type=int, default=None)
+    ap.add_argument("--thin", type=int, default=1)
+    ap.add_argument("--ess-warn", type=float, default=100.0)
+    ap.add_argument("--ess-fail", type=float, default=50.0)
+    ap.add_argument("--out", default=None, help="Default: RUN_DIR/diagnose.json")
+    args = ap.parse_args(argv)
+    report = diagnose_run_dir(args.run_dir, burn=args.burn, thin=args.thin, ess_warn=args.ess_warn, ess_fail=args.ess_fail)
+    out = Path(args.out) if args.out else Path(args.run_dir) / "diagnose.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if report.get("status") == "fail":
+        raise SystemExit(2)
+
+
+def monitor_run(argv: list[str] | None = None) -> None:
+    from .monitoring import monitor_loop
+    ap = argparse.ArgumentParser(description="Generate live monitoring plots from chain.npz or checkpoint_latest.npz")
+    ap.add_argument("run_dir")
+    ap.add_argument("--outdir", default=None, help="Default: RUN_DIR/live_figures")
+    ap.add_argument("--interval", type=float, default=60.0, help="Refresh interval in seconds")
+    ap.add_argument("--once", action="store_true", help="Generate one live snapshot and exit")
+    ap.add_argument("--stop-when-chain-exists", action="store_true", help="Exit after a completed chain.npz is present")
+    ap.add_argument("--burn", type=int, default=0)
+    ap.add_argument("--thin", type=int, default=1)
+    ap.add_argument("--params", nargs="*", default=None)
+    ap.add_argument("--format", dest="formats", action="append", default=None)
+    ap.add_argument("--dpi", type=int, default=140)
+    args = ap.parse_args(argv)
+    report = monitor_loop(
+        args.run_dir,
+        interval=args.interval,
+        once=args.once,
+        stop_when_chain_exists=args.stop_when_chain_exists,
+        outdir=args.outdir,
+        burn=args.burn,
+        thin=args.thin,
+        params=args.params,
+        formats=args.formats if args.formats else ("png",),
+        dpi=args.dpi,
+    )
+    print(json.dumps(report, indent=2, default=str))
+
+
+def main(argv: list[str] | None = None) -> None:
+    import sys
+    if argv is None:
+        argv = sys.argv[1:]
+    commands = {
+        "write-default-config": write_default_config,
+        "make-config": make_config,
+        "doctor": doctor,
+        "audit": audit_config,
+        "validate": validate_config,
+        "run": run_config,
+        "resume": resume_config,
+        "summarize": summarize_run,
+        "compare": compare_run,
+        "plot": plot_run,
+        "monitor": monitor_run,
+        "diagnose": diagnose_cmd,
+        "selftest": selftest_cmd,
+        "benchmark": benchmark_cmd,
+    }
+    if not argv or argv[0] in {"-h", "--help"}:
+        print("PTABlox commands:")
+        for name in commands:
+            print(f"  {name}")
+        print("\nUse `ptablox COMMAND --help` for command-specific help.")
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd not in commands:
+        raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
+    commands[cmd](rest)

@@ -394,13 +394,14 @@ def _load_checkpoint(path: str | Path) -> dict[str, Any]:
     return {k: d[k] for k in d.files}
 
 
-def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = None, *, progress: bool | None = None) -> dict[str, Any]:
+def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = None, *, progress: bool | None = None, extra_niter: int | None = None, target_niter: int | None = None) -> dict[str, Any]:
     config = load_config(config_path)
     run_cfg = config.get('run', {})
     outdir = ensure_dir(run_cfg.get('outdir', '/mnt/data/ptablox_runs/run'))
     write_config(config, outdir / 'config.resolved.json')
     built = build_run(config)
     niter = int(run_cfg.get('niter', 1000))
+    requested_config_niter = niter
     checkpoint_interval = int(run_cfg.get('checkpoint_interval', 100))
     write_csv = bool(run_cfg.get('write_csv', True))
     if progress is None:
@@ -418,6 +419,10 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
             pass
         chain = prev_chain
         logpost = prev_logpost
+        if extra_niter is not None:
+            niter = completed + int(extra_niter)
+        if target_niter is not None:
+            niter = int(target_niter)
     else:
         x0 = built.pv.x0
         completed = 0
@@ -436,8 +441,10 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         except Exception:
             pbar = None
 
+    no_op_resume = False
     if remaining == 0 and chain is not None and logpost is not None:
         # Explicit no-op resume path: checkpoint has already reached target niter.
+        no_op_resume = True
         final = built.sampler.initial_state(current_x)
     elif remaining == 0 and chain is None:
         final = built.sampler.initial_state(current_x)
@@ -485,10 +492,15 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     burn = int(run_cfg.get('burn', max(0, chain.shape[0] // 5)))
     posterior = posterior_summary(chain, built.pv.names, burn=burn)
     diagnostics = {
-        'version_target': '0.7.0',
-        'status': 'single-pulsar beta; package-hygiene/generic workflow release, not production 1.0',
+        'version_target': '0.8.0',
+        'status': 'single-pulsar beta; diagnostics/plotting/harness stabilization release, not production 1.0',
         'outdir': str(outdir),
         'niter_requested': niter,
+        'niter_requested_from_config': requested_config_niter,
+        'resume_checkpoint': str(resume_checkpoint) if resume_checkpoint is not None else None,
+        'extra_niter': int(extra_niter) if extra_niter is not None else None,
+        'target_niter': int(target_niter) if target_niter is not None else None,
+        'no_op_resume': bool(no_op_resume),
         'niter_completed': int(chain.shape[0] - 1),
         'elapsed_seconds': float(time.time() - start),
         'finite_logpost': bool(np.all(np.isfinite(logpost))),

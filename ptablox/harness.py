@@ -215,3 +215,113 @@ def benchmark_config(config_path: str | Path, *, nlike: int = 100, niter: int = 
         "stage_counts": stage_counts(built.sampler.stats),
         "metadata": built.metadata,
     }
+
+# --- v0.8.0 benchmark improvements: progress and move-level summaries ---------
+
+def _move_report(stats) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    names = sorted({s.name for s in stats})
+    for name in names:
+        ss = [s for s in stats if s.name == name]
+        n = len(ss)
+        accepted = sum(1 for s in ss if s.accepted)
+        stages: dict[str, int] = {}
+        for s in ss:
+            stages[s.stage] = stages.get(s.stage, 0) + 1
+        out[name] = {
+            "n": int(n),
+            "accepted": int(accepted),
+            "acceptance": float(accepted / n) if n else None,
+            "stages": stages,
+            "stage1_fraction": float(stages.get("stage1", 0) / max(1, stages.get("stage1", 0) + stages.get("stage2", 0))) if (stages.get("stage1", 0) + stages.get("stage2", 0)) else None,
+        }
+    return out
+
+
+def _run_sampler_loop(sampler, x0, niter: int, *, progress: bool = False, desc: str = "benchmark"):
+    state = sampler.initial_state(np.asarray(x0, dtype=float))
+    logpost = [state.logpost]
+    iterator = range(1, int(niter) + 1)
+    pbar = None
+    if progress:
+        try:
+            from tqdm.auto import tqdm
+            pbar = tqdm(iterator, total=int(niter), unit="iter", desc=desc, dynamic_ncols=True)
+            iterator = pbar
+        except Exception:
+            pbar = None
+    for it in iterator:
+        state = sampler.step(state, int(it))
+        logpost.append(state.logpost)
+        if pbar is not None:
+            try:
+                pbar.set_postfix(logpost=float(state.logpost))
+            except Exception:
+                pass
+    return np.asarray(logpost, dtype=float), state
+
+
+def benchmark_synthetic(*, nlike: int = 100, niter: int = 100, seed: int = 123, progress: bool = False) -> dict[str, Any]:
+    x = np.zeros(2)
+    t0 = time.perf_counter()
+    vals = [_finite_normal_loglike(x) for _ in range(int(nlike))]
+    like_elapsed = time.perf_counter() - t0
+
+    sampler = _make_sampler(seed=seed, scale=0.2, delayed=True)
+    t1 = time.perf_counter()
+    logpost, state = _run_sampler_loop(sampler, x, int(niter), progress=progress, desc="PTABlox benchmark")
+    run_elapsed = time.perf_counter() - t1
+    return {
+        "mode": "synthetic",
+        "nlike": int(nlike),
+        "niter": int(niter),
+        "likelihood_elapsed_seconds": float(like_elapsed),
+        "likelihood_calls_per_second": float(nlike / like_elapsed) if like_elapsed > 0 else float("inf"),
+        "run_elapsed_seconds": float(run_elapsed),
+        "seconds_per_iteration": float(run_elapsed / max(1, int(niter))),
+        "finite_likelihoods": bool(np.all(np.isfinite(vals))),
+        "finite_logpost": bool(np.all(np.isfinite(logpost))),
+        "acceptance_by_move": acceptance_by_move(sampler.stats),
+        "stage_counts": stage_counts(sampler.stats),
+        "move_report": _move_report(sampler.stats),
+        "final_logpost": float(logpost[-1]),
+    }
+
+
+def benchmark_config(config_path: str | Path, *, nlike: int = 100, niter: int = 100, progress: bool = False) -> dict[str, Any]:
+    from .config import load_config
+    from .run import build_run, proposal_scales
+
+    cfg = load_config(config_path)
+    t_build0 = time.perf_counter()
+    built = build_run(cfg)
+    build_elapsed = time.perf_counter() - t_build0
+    x0 = built.pv.x0.copy()
+
+    t0 = time.perf_counter()
+    vals = [float(built.target.loglike(x0)) for _ in range(int(nlike))]
+    like_elapsed = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    logpost, state = _run_sampler_loop(built.sampler, x0, int(niter), progress=progress, desc="PTABlox benchmark")
+    run_elapsed = time.perf_counter() - t1
+
+    return {
+        "mode": "config",
+        "config": str(config_path),
+        "n_dim": int(x0.size),
+        "model_build_seconds": float(build_elapsed),
+        "nlike": int(nlike),
+        "niter": int(niter),
+        "likelihood_elapsed_seconds": float(like_elapsed),
+        "likelihood_calls_per_second": float(nlike / like_elapsed) if like_elapsed > 0 else float("inf"),
+        "run_elapsed_seconds": float(run_elapsed),
+        "seconds_per_iteration": float(run_elapsed / max(1, int(niter))),
+        "finite_likelihoods": bool(np.all(np.isfinite(vals))),
+        "finite_logpost": bool(np.all(np.isfinite(logpost))),
+        "acceptance_by_move": acceptance_by_move(built.sampler.stats),
+        "stage_counts": stage_counts(built.sampler.stats),
+        "move_report": _move_report(built.sampler.stats),
+        "proposal_scales": proposal_scales(built.sampler),
+        "metadata": built.metadata,
+    }

@@ -25,3 +25,6 @@ __all__ = [
     "plot_ess_by_parameter",
     "simple_ess",
 ]
+# v0.8.0 public helpers
+from .plots import display_names, plot_trace_pages
+__all__.extend(["display_names", "plot_trace_pages"])

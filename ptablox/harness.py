@@ -127,11 +127,40 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
     def synthetic_io_check():
         return _synthetic_run_dir(root / "synthetic_run")
 
+    def timing_manifold_check():
+        from .timing import ArrayResidualEngine
+        from .likelihood.woodbury import WoodburyGPLikelihood
+        from .likelihood.timing_manifold import TimingManifoldLikelihood
+        rng = np.random.default_rng(909)
+        n, d = 24, 2
+        r0 = rng.normal(scale=1e-6, size=n)
+        J = rng.normal(scale=1e-7, size=(n, d))
+        engine = ArrayResidualEngine(r0, J, timing_params=["F0", "F1"])
+        noise = WoodburyGPLikelihood.diagonal(np.full(n, 1e-12))
+        like = TimingManifoldLikelihood(engine, noise)
+        z = np.array([0.15, -0.05])
+        exact = like.exact_loglike(z)
+        local = like.local_loglike(z)
+        terr = like.trust_region_error(z)
+        prop_cov = like.proposal_covariance(scale=0.2)
+        assert np.isfinite(exact) and np.isfinite(local)
+        assert abs(exact - local) < 1e-9
+        assert engine.fit_count == 0
+        assert prop_cov.shape == (d, d) and np.all(np.isfinite(prop_cov))
+        return {
+            "timing_params": like.timing_params,
+            "engine_fit_count": int(engine.fit_count),
+            "exact_local_absdiff": float(abs(exact - local)),
+            "max_abs_residual_error": terr["max_abs_residual_error"],
+            "metric_condition": like.report()["metric_condition"],
+        }
+
     checks.append(_check("version", version_check))
     checks.append(_check("sampler_finite", sampler_finite_check))
     checks.append(_check("delayed_acceptance_cache_integrity", da_cache_check))
     checks.append(_check("deterministic_resume_equivalence", resume_equivalence_check))
     checks.append(_check("synthetic_run_directory_io", synthetic_io_check))
+    checks.append(_check("timing_manifold_no_fit", timing_manifold_check))
 
     if include_plots:
         def plotting_check():
@@ -147,7 +176,7 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
     report = {
         "ok": bool(ok),
         "version": __version__,
-        "scope": "fast algorithmic/package harness; not a real-pulsar convergence certificate",
+        "scope": "fast algorithmic/package harness including timing-manifold no-fit checks; not a real-pulsar convergence certificate",
         "outdir": str(root),
         "checks": checks,
     }

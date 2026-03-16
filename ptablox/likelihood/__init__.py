@@ -1,5 +1,7 @@
-from .white import WhiteLikelihood
-from .latent_gp import gaussian_conditional_coefficients, elliptical_slice
-from .timing_white_model import TimingWhiteModel
-
-__all__ = ["WhiteLikelihood", "gaussian_conditional_coefficients", "elliptical_slice", "TimingWhiteModel"]
+"""PTABlox likelihood backends."""
+try:
+    from .white import WhiteLikelihood
+    from .woodbury import WoodburyGPLikelihood
+    from .timing_manifold import TimingManifoldLikelihood
+except Exception:  # pragma: no cover
+    pass

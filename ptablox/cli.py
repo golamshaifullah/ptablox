@@ -975,10 +975,6 @@ def make_config(argv: list[str] | None = None) -> None:
     print(args.out)
 
 
-if __name__ == "__main__":
-    main()
-
-
 # --- v0.6 generic workflow additions -------------------------------------------------
 
 def _config_component_plan(cfg: dict) -> dict:
@@ -1641,3 +1637,103 @@ def main(argv: list[str] | None = None) -> None:
     if cmd not in commands:
         raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
     commands[cmd](rest)
+
+# --- v0.9.0 timing-manifold backend command surface --------------------------
+
+def timing_manifold_check(argv: list[str] | None = None) -> None:
+    """Check the no-fit timing-manifold likelihood on synthetic or libstempo data."""
+    import sys
+    from .timing import ArrayResidualEngine, LibstempoResidualEngine
+    from .likelihood.woodbury import WoodburyGPLikelihood
+    from .likelihood.timing_manifold import TimingManifoldLikelihood
+
+    ap = argparse.ArgumentParser(description="Check PTABlox timing-manifold likelihood. Synthetic by default; libstempo when --par/--tim are supplied.")
+    ap.add_argument("--par", default=None, help="Optional par file for a libstempo no-fit residual check")
+    ap.add_argument("--tim", default=None, help="Optional tim file for a libstempo no-fit residual check")
+    ap.add_argument("--params", nargs="+", default=["F0", "F1"], help="Timing parameters to use")
+    ap.add_argument("--maxobs", type=int, default=5000)
+    ap.add_argument("--eps", type=float, default=1e-4, help="Finite-difference step in scaled coordinates")
+    ap.add_argument("--out", default=None, help="Optional JSON report path")
+    args = ap.parse_args(argv)
+
+    if bool(args.par) != bool(args.tim):
+        raise SystemExit("Use both --par and --tim, or neither for the synthetic check")
+
+    if args.par and args.tim:
+        engine = LibstempoResidualEngine(args.par, args.tim, args.params, maxobs=args.maxobs)
+        r0 = engine.reference_residuals()
+        # This is a backend mechanics check, not a real noise model.  Use a unit
+        # diagonal variance scaled from the residual RMS so the metric is finite.
+        var = max(float(np.var(r0)), 1e-24)
+        noise = WoodburyGPLikelihood.diagonal(np.full(r0.size, var))
+        mode = "libstempo_no_fit"
+    else:
+        rng = np.random.default_rng(9090)
+        n, d = 32, len(args.params)
+        r0 = rng.normal(scale=1e-6, size=n)
+        J = rng.normal(scale=1e-7, size=(n, d))
+        engine = ArrayResidualEngine(r0, J, timing_params=list(args.params))
+        noise = WoodburyGPLikelihood.diagonal(np.full(n, 1e-12))
+        mode = "synthetic"
+
+    like = TimingManifoldLikelihood(engine, noise, jac_eps=args.eps)
+    z0 = np.zeros(like.ndim)
+    ztest = np.full(like.ndim, 0.05)
+    exact0 = like.exact_loglike(z0)
+    local0 = like.local_loglike(z0)
+    terr = like.trust_region_error(ztest)
+    report = {
+        "ok": bool(np.isfinite(exact0) and np.isfinite(local0)),
+        "version_target": "0.9.0",
+        "mode": mode,
+        "scope": "timing-manifold/no-fit likelihood mechanics; not a posterior convergence certificate",
+        "exact_loglike_anchor": float(exact0),
+        "local_loglike_anchor": float(local0),
+        "anchor_absdiff": float(abs(exact0 - local0)),
+        "trust_region_test": terr,
+        "manifold": like.report(),
+    }
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    print(json.dumps(report, indent=2, default=str))
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
+# Final v0.9.0 command surface.
+def main(argv: list[str] | None = None) -> None:
+    import sys
+    if argv is None:
+        argv = sys.argv[1:]
+    commands = {
+        "write-default-config": write_default_config,
+        "make-config": make_config,
+        "doctor": doctor,
+        "audit": audit_config,
+        "validate": validate_config,
+        "run": run_config,
+        "resume": resume_config,
+        "summarize": summarize_run,
+        "compare": compare_run,
+        "plot": plot_run,
+        "monitor": monitor_run,
+        "diagnose": diagnose_cmd,
+        "selftest": selftest_cmd,
+        "benchmark": benchmark_cmd,
+        "timing-manifold-check": timing_manifold_check,
+    }
+    if not argv or argv[0] in {"-h", "--help"}:
+        print("PTABlox commands:")
+        for name in commands:
+            print(f"  {name}")
+        print("\nUse `ptablox COMMAND --help` for command-specific help.")
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd not in commands:
+        raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
+    commands[cmd](rest)
+
+
+if __name__ == "__main__":
+    main()

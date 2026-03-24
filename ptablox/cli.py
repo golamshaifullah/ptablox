@@ -1638,11 +1638,34 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"unknown command {cmd!r}. Use `ptablox --help`.")
     commands[cmd](rest)
 
-# --- v0.9.0 timing-manifold backend command surface --------------------------
+
+# --- v0.9.1 timing-manifold numerical-stability helpers -----------------------
+
+def _parse_param_scales(items: list[str] | None) -> dict[str, float]:
+    """Parse NAME=SCALE CLI entries for timing-manifold scaled coordinates."""
+    out: dict[str, float] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise SystemExit(f"invalid --param-scale {item!r}; expected NAME=SCALE")
+        name, value = item.split("=", 1)
+        name = name.strip()
+        if not name:
+            raise SystemExit(f"invalid --param-scale {item!r}; empty name")
+        try:
+            val = float(value)
+        except Exception as exc:
+            raise SystemExit(f"invalid --param-scale {item!r}; scale is not numeric") from exc
+        if not np.isfinite(val) or val == 0.0:
+            raise SystemExit(f"invalid --param-scale {item!r}; scale must be finite and nonzero")
+        out[name] = abs(val)
+    return out
+
+# --- v0.9.1 timing-manifold backend command surface --------------------------
 
 def timing_manifold_check(argv: list[str] | None = None) -> None:
     """Check the no-fit timing-manifold likelihood on synthetic or libstempo data."""
     import sys
+    from . import __version__
     from .timing import ArrayResidualEngine, LibstempoResidualEngine
     from .likelihood.woodbury import WoodburyGPLikelihood
     from .likelihood.timing_manifold import TimingManifoldLikelihood
@@ -1651,19 +1674,29 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
     ap.add_argument("--par", default=None, help="Optional par file for a libstempo no-fit residual check")
     ap.add_argument("--tim", default=None, help="Optional tim file for a libstempo no-fit residual check")
     ap.add_argument("--params", nargs="+", default=["F0", "F1"], help="Timing parameters to use")
+    ap.add_argument("--param-scale", action="append", default=[], metavar="NAME=SCALE", help="Override timing coordinate scale, e.g. --param-scale F0=1e-12 --param-scale F1=1e-20")
     ap.add_argument("--maxobs", type=int, default=5000)
     ap.add_argument("--eps", type=float, default=1e-4, help="Finite-difference step in scaled coordinates")
+    ap.add_argument("--test-step", type=float, default=0.05, help="Trust-region test offset in scaled coordinates")
+    ap.add_argument("--rank-rtol", type=float, default=1e-12, help="Relative tolerance for timing-metric rank diagnostics")
+    ap.add_argument("--max-condition", type=float, default=1e12, help="Maximum condition number used for regularized metric inverse")
+    ap.add_argument("--metric-jitter", type=float, default=1e-24, help="Minimum eigenvalue floor for regularized timing metric")
+    ap.add_argument("--max-local-loglike-error", type=float, default=1.0, help="Warn/fail threshold for local-vs-exact trust-region log-likelihood error")
+    ap.add_argument("--strict", action="store_true", help="Exit nonzero if metric is rank-deficient or trust-region error exceeds threshold")
     ap.add_argument("--out", default=None, help="Optional JSON report path")
     args = ap.parse_args(argv)
 
     if bool(args.par) != bool(args.tim):
         raise SystemExit("Use both --par and --tim, or neither for the synthetic check")
 
+    scale_overrides = _parse_param_scales(args.param_scale)
+
     if args.par and args.tim:
-        engine = LibstempoResidualEngine(args.par, args.tim, args.params, maxobs=args.maxobs)
+        engine = LibstempoResidualEngine(args.par, args.tim, args.params, maxobs=args.maxobs, scales=scale_overrides)
         r0 = engine.reference_residuals()
         # This is a backend mechanics check, not a real noise model.  Use a unit
-        # diagonal variance scaled from the residual RMS so the metric is finite.
+        # diagonal variance scaled from the residual RMS so the metric is finite
+        # if the timing columns are numerically identifiable.
         var = max(float(np.var(r0)), 1e-24)
         noise = WoodburyGPLikelihood.diagonal(np.full(r0.size, var))
         mode = "libstempo_no_fit"
@@ -1671,27 +1704,57 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         rng = np.random.default_rng(9090)
         n, d = 32, len(args.params)
         r0 = rng.normal(scale=1e-6, size=n)
+        # Use different column norms so rank/conditioning diagnostics are tested
+        # even in synthetic mode.
         J = rng.normal(scale=1e-7, size=(n, d))
         engine = ArrayResidualEngine(r0, J, timing_params=list(args.params))
         noise = WoodburyGPLikelihood.diagonal(np.full(n, 1e-12))
         mode = "synthetic"
 
-    like = TimingManifoldLikelihood(engine, noise, jac_eps=args.eps)
+    like = TimingManifoldLikelihood(
+        engine,
+        noise,
+        jac_eps=args.eps,
+        rank_rtol=args.rank_rtol,
+        max_condition=args.max_condition,
+        metric_jitter=args.metric_jitter,
+    )
     z0 = np.zeros(like.ndim)
-    ztest = np.full(like.ndim, 0.05)
+    ztest = np.full(like.ndim, float(args.test_step))
     exact0 = like.exact_loglike(z0)
     local0 = like.local_loglike(z0)
     terr = like.trust_region_error(ztest)
+    manifold = like.report()
+    warnings = []
+    if manifold.get("metric_rank_deficient"):
+        warnings.append("timing metric is rank-deficient; use parameter scales, fewer parameters, or stronger regularization before metric proposals")
+    if float(terr.get("abs_loglike_error", np.inf)) > float(args.max_local_loglike_error):
+        warnings.append("local timing approximation exceeds max-local-loglike-error threshold")
+    scale_report = engine.parameter_scale_report() if hasattr(engine, "parameter_scale_report") else None
+    ok = bool(np.isfinite(exact0) and np.isfinite(local0))
+    if args.strict and warnings:
+        ok = False
     report = {
-        "ok": bool(np.isfinite(exact0) and np.isfinite(local0)),
-        "version_target": "0.9.0",
+        "ok": ok,
+        "version_target": __version__,
         "mode": mode,
         "scope": "timing-manifold/no-fit likelihood mechanics; not a posterior convergence certificate",
         "exact_loglike_anchor": float(exact0),
         "local_loglike_anchor": float(local0),
         "anchor_absdiff": float(abs(exact0 - local0)),
         "trust_region_test": terr,
-        "manifold": like.report(),
+        "manifold": manifold,
+        "parameter_scales": scale_report,
+        "settings": {
+            "eps": float(args.eps),
+            "test_step": float(args.test_step),
+            "rank_rtol": float(args.rank_rtol),
+            "max_condition": float(args.max_condition),
+            "metric_jitter": float(args.metric_jitter),
+            "max_local_loglike_error": float(args.max_local_loglike_error),
+            "strict": bool(args.strict),
+        },
+        "warnings": warnings,
     }
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -1701,7 +1764,7 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         raise SystemExit(1)
 
 
-# Final v0.9.0 command surface.
+# Final v0.9.1 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:

@@ -8,6 +8,34 @@ import numpy as np
 Array = np.ndarray
 
 
+DEFAULT_TIMING_PARAMETER_SCALES: dict[str, float] = {
+    # Dimensionful fallback scales used only when a par-file uncertainty is
+    # absent/unusable or when passed explicitly through CLI/config.  Internal
+    # manifold coordinates are z_i = (theta_i - theta_ref_i)/scale_i.
+    "F0": 1.0e-12,
+    "F1": 1.0e-20,
+    "F2": 1.0e-30,
+    "F3": 1.0e-40,
+    "DM": 1.0e-4,
+    "DM1": 1.0e-6,
+    "DM2": 1.0e-8,
+    "PX": 1.0e-3,
+    "PMRA": 1.0e-3,
+    "PMDEC": 1.0e-3,
+    "PMELONG": 1.0e-3,
+    "PMELAT": 1.0e-3,
+    "ELONG": 1.0e-6,
+    "ELAT": 1.0e-6,
+    "RAJ": 1.0e-9,
+    "DECJ": 1.0e-9,
+    "A1": 1.0e-6,
+    "PB": 1.0e-9,
+    "T0": 1.0e-6,
+    "ECC": 1.0e-8,
+    "OM": 1.0e-6,
+}
+
+
 class ResidualEngine(Protocol):
     """Protocol for nonlinear timing residual engines.
 
@@ -105,13 +133,26 @@ class LibstempoResidualEngine:
         self._ref_values = {p: float(self.t2pulsar[p].val) for p in self.timing_params}
         self._scales = {}
         scales = {} if scales is None else dict(scales)
+        self._scale_sources = {}
         for p in self.timing_params:
             sc = scales.get(p, None)
+            source = "override" if sc is not None else "par_error"
             if sc is None:
-                sc = float(self.t2pulsar[p].err)
+                try:
+                    sc = float(self.t2pulsar[p].err)
+                except Exception:
+                    sc = np.nan
             if not np.isfinite(sc) or sc == 0.0:
-                raise ValueError(f"Timing parameter {p!r} has unusable scale {sc}")
-            self._scales[p] = float(sc)
+                sc = DEFAULT_TIMING_PARAMETER_SCALES.get(p, None)
+                source = "default_fallback"
+            if sc is None or not np.isfinite(sc) or sc == 0.0:
+                # Last-resort relative fallback.  This is intentionally explicit
+                # in parameter_scales so users can override it.
+                ref = abs(float(self.t2pulsar[p].val))
+                sc = max(ref * 1.0e-12, 1.0e-30)
+                source = "relative_fallback"
+            self._scales[p] = float(abs(sc))
+            self._scale_sources[p] = source
         self._r0 = self._residuals_current()
         self.fit_count = 0
         self.residual_calls = 0
@@ -120,6 +161,17 @@ class LibstempoResidualEngine:
     @property
     def parameter_scales(self) -> list[TimingParameterScale]:
         return [TimingParameterScale(p, self._ref_values[p], self._scales[p]) for p in self.timing_params]
+
+    def parameter_scale_report(self) -> list[dict[str, float | str]]:
+        return [
+            {
+                "name": p,
+                "reference_value": float(self._ref_values[p]),
+                "scale": float(self._scales[p]),
+                "source": self._scale_sources.get(p, "unknown"),
+            }
+            for p in self.timing_params
+        ]
 
     def _residuals_current(self) -> Array:
         return np.asarray(self.t2pulsar.residuals(), dtype=float)[self._order].copy()

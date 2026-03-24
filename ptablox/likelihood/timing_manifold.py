@@ -10,6 +10,61 @@ from .woodbury import WoodburyGPLikelihood
 Array = np.ndarray
 
 
+def _symmetrize(A: Array) -> Array:
+    A = np.asarray(A, dtype=float)
+    return 0.5 * (A + A.T)
+
+
+def metric_spectrum(H: Array, *, rtol: float = 1.0e-12, max_condition: float = 1.0e12, jitter: float = 1.0e-24) -> dict[str, Any]:
+    """Return robust rank/conditioning diagnostics for a timing metric.
+
+    The raw timing metric H = J^T C^{-1} J can be singular when timing
+    columns are linearly dependent under the current noise metric or when raw
+    finite-difference steps are badly scaled.  The sampler should not invert
+    H directly; it should use the regularized eigen spectrum reported here.
+    """
+    Hs = _symmetrize(H)
+    if Hs.size == 0:
+        return {
+            "rank": 0,
+            "dimension": 0,
+            "rank_rtol": float(rtol),
+            "eigenvalues": [],
+            "singular_values": [],
+            "condition_raw": float("inf"),
+            "condition_regularized": float("inf"),
+            "regularization_floor": float(jitter),
+            "is_rank_deficient": True,
+        }
+    evals = np.linalg.eigvalsh(Hs)
+    evals = np.asarray(evals, dtype=float)
+    # H should be PSD.  Small negative values can appear from numerical noise.
+    abs_evals = np.abs(evals)
+    max_eval = float(np.max(abs_evals)) if abs_evals.size else 0.0
+    tol = float(rtol) * max(max_eval, 1.0)
+    rank = int(np.sum(abs_evals > tol))
+    positive = evals[evals > tol]
+    if positive.size == evals.size and positive.size > 0:
+        cond_raw = float(np.max(positive) / np.min(positive))
+    else:
+        cond_raw = float("inf")
+    floor_from_condition = max_eval / float(max_condition) if max_eval > 0 and np.isfinite(max_eval) else 0.0
+    floor = max(float(jitter), floor_from_condition, tol)
+    clipped = np.maximum(evals, floor)
+    cond_reg = float(np.max(clipped) / np.min(clipped)) if clipped.size else float("inf")
+    return {
+        "rank": rank,
+        "dimension": int(evals.size),
+        "rank_rtol": float(rtol),
+        "eigenvalues": [float(x) for x in evals],
+        "singular_values": [float(x) for x in np.sort(abs_evals)[::-1]],
+        "condition_raw": cond_raw,
+        "condition_regularized": cond_reg,
+        "regularization_floor": float(floor),
+        "is_rank_deficient": bool(rank < int(evals.size)),
+    }
+
+
 @dataclass
 class TimingManifoldLikelihood:
     """Likelihood adapted to nonlinear timing parameters.
@@ -28,6 +83,9 @@ class TimingManifoldLikelihood:
     noise: WoodburyGPLikelihood
     anchor_z: Array | None = None
     jac_eps: float = 1.0e-4
+    rank_rtol: float = 1.0e-12
+    max_condition: float = 1.0e12
+    metric_jitter: float = 1.0e-24
     refresh_count: int = 0
     exact_calls: int = 0
     local_calls: int = 0
@@ -58,6 +116,7 @@ class TimingManifoldLikelihood:
         if recompute_jacobian or not hasattr(self, "J_anchor"):
             self.J_anchor = self.engine.jacobian(self.anchor_z, eps=self.jac_eps)
         self.metric_anchor = self.noise.timing_metric(self.J_anchor)
+        self.metric_spectrum_anchor = metric_spectrum(self.metric_anchor, rtol=self.rank_rtol, max_condition=self.max_condition, jitter=self.metric_jitter)
         self.gradient_anchor = self.noise.timing_gradient(self.r_anchor, self.J_anchor)
         self.refresh_count += 1
 
@@ -82,13 +141,28 @@ class TimingManifoldLikelihood:
         ll0 = self.noise.loglike(self.r_anchor)
         return float(ll0 + self.gradient_anchor @ dz - 0.5 * dz @ self.metric_anchor @ dz)
 
-    def proposal_covariance(self, *, scale: float = 1.0, jitter: float = 1.0e-12, max_condition: float = 1.0e12) -> Array:
-        H = np.asarray(self.metric_anchor, dtype=float)
-        H = H + float(jitter) * np.eye(H.shape[0])
-        cond = np.linalg.cond(H)
-        if not np.isfinite(cond) or cond > max_condition:
-            H = H + max(jitter, np.trace(H) / max(1, H.shape[0]) * 1e-8) * np.eye(H.shape[0])
-        return float(scale) ** 2 * sl.inv(H, check_finite=False)
+    def proposal_covariance(self, *, scale: float = 1.0, jitter: float | None = None, max_condition: float | None = None) -> Array:
+        """Regularized inverse timing metric covariance.
+
+        This never directly inverts a singular H.  It diagonalizes the
+        symmetrized metric and clips eigenvalues to a floor set by jitter,
+        rank tolerance, and maximum condition number.  The returned covariance
+        is therefore finite even for rank-deficient timing metrics, and the
+        rank deficiency is exposed in report() rather than hidden.
+        """
+        H = _symmetrize(np.asarray(self.metric_anchor, dtype=float))
+        jitter = self.metric_jitter if jitter is None else float(jitter)
+        max_condition = self.max_condition if max_condition is None else float(max_condition)
+        spec = metric_spectrum(H, rtol=self.rank_rtol, max_condition=max_condition, jitter=jitter)
+        evals, evecs = np.linalg.eigh(H)
+        floor = float(spec["regularization_floor"])
+        clipped = np.maximum(evals, floor)
+        invH = (evecs * (1.0 / clipped)) @ evecs.T
+        cov = float(scale) ** 2 * _symmetrize(invH)
+        return cov
+
+    def metric_report(self) -> dict[str, Any]:
+        return dict(self.metric_spectrum_anchor)
 
     def profile_local_offsets(self, z: Array | None = None, M: Array | None = None, *, ridge: float = 0.0) -> dict[str, Any]:
         r = self.local_residuals(self.anchor_z if z is None else z)
@@ -121,6 +195,14 @@ class TimingManifoldLikelihood:
             "exact_calls": int(self.exact_calls),
             "local_calls": int(self.local_calls),
             "engine_fit_count": None if fit_count is None else int(fit_count),
-            "metric_condition": float(np.linalg.cond(self.metric_anchor)),
+            "metric_condition": float(self.metric_spectrum_anchor["condition_raw"]),
+            "metric_condition_raw": float(self.metric_spectrum_anchor["condition_raw"]),
+            "metric_condition_regularized": float(self.metric_spectrum_anchor["condition_regularized"]),
+            "metric_rank": int(self.metric_spectrum_anchor["rank"]),
+            "metric_dimension": int(self.metric_spectrum_anchor["dimension"]),
+            "metric_rank_deficient": bool(self.metric_spectrum_anchor["is_rank_deficient"]),
+            "metric_singular_values": list(self.metric_spectrum_anchor["singular_values"]),
+            "metric_eigenvalues": list(self.metric_spectrum_anchor["eigenvalues"]),
+            "metric_regularization_floor": float(self.metric_spectrum_anchor["regularization_floor"]),
             "metadata": dict(self.metadata),
         }

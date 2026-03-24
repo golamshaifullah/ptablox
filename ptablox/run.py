@@ -492,7 +492,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     burn = int(run_cfg.get('burn', max(0, chain.shape[0] // 5)))
     posterior = posterior_summary(chain, built.pv.names, burn=burn)
     diagnostics = {
-        'version_target': '0.8.0',
+        'version_target': __import__('ptablox').__version__,
         'status': 'single-pulsar beta; diagnostics/plotting/harness stabilization release, not production 1.0',
         'outdir': str(outdir),
         'niter_requested': niter,

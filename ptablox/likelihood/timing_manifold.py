@@ -82,7 +82,7 @@ class TimingManifoldLikelihood:
     engine: Any
     noise: WoodburyGPLikelihood
     anchor_z: Array | None = None
-    jac_eps: float = 1.0e-4
+    jac_eps: Any = None
     rank_rtol: float = 1.0e-12
     max_condition: float = 1.0e12
     metric_jitter: float = 1.0e-24
@@ -204,5 +204,6 @@ class TimingManifoldLikelihood:
             "metric_singular_values": list(self.metric_spectrum_anchor["singular_values"]),
             "metric_eigenvalues": list(self.metric_spectrum_anchor["eigenvalues"]),
             "metric_regularization_floor": float(self.metric_spectrum_anchor["regularization_floor"]),
+            "jacobian_diagnostics": self.engine.jacobian_diagnostics() if hasattr(self.engine, "jacobian_diagnostics") else None,
             "metadata": dict(self.metadata),
         }

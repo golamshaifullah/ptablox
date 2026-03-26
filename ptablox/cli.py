@@ -1639,7 +1639,7 @@ def main(argv: list[str] | None = None) -> None:
     commands[cmd](rest)
 
 
-# --- v0.9.1 timing-manifold numerical-stability helpers -----------------------
+# --- v0.9.2 timing-manifold numerical-stability helpers -----------------------
 
 def _parse_param_scales(items: list[str] | None) -> dict[str, float]:
     """Parse NAME=SCALE CLI entries for timing-manifold scaled coordinates."""
@@ -1660,7 +1660,27 @@ def _parse_param_scales(items: list[str] | None) -> dict[str, float]:
         out[name] = abs(val)
     return out
 
-# --- v0.9.1 timing-manifold backend command surface --------------------------
+
+def _parse_param_eps(items: list[str] | None) -> dict[str, float]:
+    """Parse NAME=EPS CLI entries for timing-manifold finite differences."""
+    out: dict[str, float] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise SystemExit(f"invalid --param-eps {item!r}; expected NAME=EPS")
+        name, value = item.split("=", 1)
+        name = name.strip()
+        if not name:
+            raise SystemExit(f"invalid --param-eps {item!r}; empty name")
+        try:
+            val = float(value)
+        except Exception as exc:
+            raise SystemExit(f"invalid --param-eps {item!r}; eps is not numeric") from exc
+        if not np.isfinite(val) or val <= 0.0:
+            raise SystemExit(f"invalid --param-eps {item!r}; eps must be finite and positive")
+        out[name] = val
+    return out
+
+# --- v0.9.2 timing-manifold backend command surface --------------------------
 
 def timing_manifold_check(argv: list[str] | None = None) -> None:
     """Check the no-fit timing-manifold likelihood on synthetic or libstempo data."""
@@ -1674,9 +1694,14 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
     ap.add_argument("--par", default=None, help="Optional par file for a libstempo no-fit residual check")
     ap.add_argument("--tim", default=None, help="Optional tim file for a libstempo no-fit residual check")
     ap.add_argument("--params", nargs="+", default=["F0", "F1"], help="Timing parameters to use")
-    ap.add_argument("--param-scale", action="append", default=[], metavar="NAME=SCALE", help="Override timing coordinate scale, e.g. --param-scale F0=1e-12 --param-scale F1=1e-20")
+    ap.add_argument("--param-scale", action="append", default=[], metavar="NAME=SCALE", help="Override timing coordinate scale, e.g. --param-scale F0=1e-10 --param-scale F1=1e-18")
+    ap.add_argument("--param-eps", action="append", default=[], metavar="NAME=EPS", help="Override finite-difference step in scaled coordinates for one parameter, e.g. --param-eps F0=1e-2")
+    ap.add_argument("--auto-eps", action="store_true", help="Calibrate per-parameter finite-difference eps until residual changes are numerically visible")
+    ap.add_argument("--auto-eps-min-rms", type=float, default=1e-11, help="Minimum RMS residual delta used by --auto-eps")
+    ap.add_argument("--auto-eps-max", type=float, default=1.0, help="Maximum scaled finite-difference eps used by --auto-eps")
+    ap.add_argument("--auto-eps-growth", type=float, default=10.0, help="Multiplicative eps growth factor used by --auto-eps")
     ap.add_argument("--maxobs", type=int, default=5000)
-    ap.add_argument("--eps", type=float, default=1e-4, help="Finite-difference step in scaled coordinates")
+    ap.add_argument("--eps", type=float, default=None, help="Global finite-difference step in scaled coordinates; by default PTABlox uses parameter-specific registry values")
     ap.add_argument("--test-step", type=float, default=0.05, help="Trust-region test offset in scaled coordinates")
     ap.add_argument("--rank-rtol", type=float, default=1e-12, help="Relative tolerance for timing-metric rank diagnostics")
     ap.add_argument("--max-condition", type=float, default=1e12, help="Maximum condition number used for regularized metric inverse")
@@ -1690,6 +1715,8 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         raise SystemExit("Use both --par and --tim, or neither for the synthetic check")
 
     scale_overrides = _parse_param_scales(args.param_scale)
+    eps_overrides = _parse_param_eps(args.param_eps)
+    jac_eps = eps_overrides if eps_overrides else args.eps
 
     if args.par and args.tim:
         engine = LibstempoResidualEngine(args.par, args.tim, args.params, maxobs=args.maxobs, scales=scale_overrides)
@@ -1711,10 +1738,21 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         noise = WoodburyGPLikelihood.diagonal(np.full(n, 1e-12))
         mode = "synthetic"
 
+    auto_eps_report = None
+    if args.auto_eps:
+        if not hasattr(engine, "calibrate_eps"):
+            raise SystemExit("--auto-eps requires an engine with calibrate_eps support")
+        jac_eps, auto_eps_report = engine.calibrate_eps(
+            initial_eps=jac_eps,
+            min_rms_delta_residual=args.auto_eps_min_rms,
+            max_eps=args.auto_eps_max,
+            growth=args.auto_eps_growth,
+        )
+
     like = TimingManifoldLikelihood(
         engine,
         noise,
-        jac_eps=args.eps,
+        jac_eps=jac_eps,
         rank_rtol=args.rank_rtol,
         max_condition=args.max_condition,
         metric_jitter=args.metric_jitter,
@@ -1746,7 +1784,13 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         "manifold": manifold,
         "parameter_scales": scale_report,
         "settings": {
-            "eps": float(args.eps),
+            "eps": None if args.eps is None else float(args.eps),
+            "param_eps": eps_overrides,
+            "jac_eps_used": jac_eps,
+            "auto_eps": bool(args.auto_eps),
+            "auto_eps_min_rms": float(args.auto_eps_min_rms),
+            "auto_eps_max": float(args.auto_eps_max),
+            "auto_eps_growth": float(args.auto_eps_growth),
             "test_step": float(args.test_step),
             "rank_rtol": float(args.rank_rtol),
             "max_condition": float(args.max_condition),
@@ -1754,6 +1798,7 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
             "max_local_loglike_error": float(args.max_local_loglike_error),
             "strict": bool(args.strict),
         },
+        "auto_eps_report": auto_eps_report,
         "warnings": warnings,
     }
     if args.out:
@@ -1764,7 +1809,7 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         raise SystemExit(1)
 
 
-# Final v0.9.1 command surface.
+# Final v0.9.2 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:

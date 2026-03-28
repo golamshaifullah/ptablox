@@ -1680,6 +1680,24 @@ def _parse_param_eps(items: list[str] | None) -> dict[str, float]:
         out[name] = val
     return out
 
+
+
+def _parse_float_list(value: str | None, *, default: list[float]) -> list[float]:
+    if value is None:
+        return list(default)
+    out: list[float] = []
+    for part in str(value).replace(",", " ").split():
+        try:
+            x = float(part)
+        except Exception as exc:
+            raise SystemExit(f"invalid float list entry {part!r}") from exc
+        if not np.isfinite(x) or x <= 0.0:
+            raise SystemExit(f"invalid trust-region step {part!r}; steps must be finite and positive")
+        out.append(float(x))
+    if not out:
+        raise SystemExit("trust-region step list may not be empty")
+    return sorted(set(out))
+
 # --- v0.9.2 timing-manifold backend command surface --------------------------
 
 def timing_manifold_check(argv: list[str] | None = None) -> None:
@@ -1702,7 +1720,9 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
     ap.add_argument("--auto-eps-growth", type=float, default=10.0, help="Multiplicative eps growth factor used by --auto-eps")
     ap.add_argument("--maxobs", type=int, default=5000)
     ap.add_argument("--eps", type=float, default=None, help="Global finite-difference step in scaled coordinates; by default PTABlox uses parameter-specific registry values")
-    ap.add_argument("--test-step", type=float, default=0.05, help="Trust-region test offset in scaled coordinates")
+    ap.add_argument("--test-step", type=float, default=None, help="Manual trust-region test offset in scaled coordinates. If omitted with --strict, PTABlox calibrates the trust region automatically.")
+    ap.add_argument("--auto-trust-region", action="store_true", help="Calibrate the largest local timing step whose local-vs-exact log-likelihood error is below threshold")
+    ap.add_argument("--trust-steps", default="1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,5e-2", help="Comma/space-separated scaled trust-region step ladder used by --auto-trust-region")
     ap.add_argument("--rank-rtol", type=float, default=1e-12, help="Relative tolerance for timing-metric rank diagnostics")
     ap.add_argument("--max-condition", type=float, default=1e12, help="Maximum condition number used for regularized metric inverse")
     ap.add_argument("--metric-jitter", type=float, default=1e-24, help="Minimum eigenvalue floor for regularized timing metric")
@@ -1758,9 +1778,28 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         metric_jitter=args.metric_jitter,
     )
     z0 = np.zeros(like.ndim)
-    ztest = np.full(like.ndim, float(args.test_step))
     exact0 = like.exact_loglike(z0)
     local0 = like.local_loglike(z0)
+
+    manual_test_step = args.test_step is not None
+    auto_trust = bool(args.auto_trust_region or (args.strict and not manual_test_step))
+    trust_region = None
+    trust_steps = _parse_float_list(args.trust_steps, default=[1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3, 1.0e-2, 3.0e-2, 5.0e-2])
+    if auto_trust:
+        trust_region = like.calibrate_trust_region(
+            steps=trust_steps,
+            max_local_loglike_error=args.max_local_loglike_error,
+        )
+        if manual_test_step:
+            test_step_used = float(args.test_step)
+        elif trust_region.get("accepted"):
+            test_step_used = float(trust_region["max_step"])
+        else:
+            test_step_used = float(trust_steps[0])
+    else:
+        test_step_used = float(args.test_step if args.test_step is not None else 0.05)
+
+    ztest = np.full(like.ndim, float(test_step_used))
     terr = like.trust_region_error(ztest)
     manifold = like.report()
     warnings = []
@@ -1768,6 +1807,8 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         warnings.append("timing metric is rank-deficient; use parameter scales, fewer parameters, or stronger regularization before metric proposals")
     if float(terr.get("abs_loglike_error", np.inf)) > float(args.max_local_loglike_error):
         warnings.append("local timing approximation exceeds max-local-loglike-error threshold")
+    if auto_trust and trust_region is not None and not trust_region.get("accepted"):
+        warnings.append("auto trust-region calibration found no accepted local step")
     scale_report = engine.parameter_scale_report() if hasattr(engine, "parameter_scale_report") else None
     ok = bool(np.isfinite(exact0) and np.isfinite(local0))
     if args.strict and warnings:
@@ -1791,7 +1832,10 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
             "auto_eps_min_rms": float(args.auto_eps_min_rms),
             "auto_eps_max": float(args.auto_eps_max),
             "auto_eps_growth": float(args.auto_eps_growth),
-            "test_step": float(args.test_step),
+            "test_step": None if args.test_step is None else float(args.test_step),
+            "test_step_used": float(test_step_used),
+            "auto_trust_region": bool(auto_trust),
+            "trust_steps": trust_steps,
             "rank_rtol": float(args.rank_rtol),
             "max_condition": float(args.max_condition),
             "metric_jitter": float(args.metric_jitter),
@@ -1799,6 +1843,7 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
             "strict": bool(args.strict),
         },
         "auto_eps_report": auto_eps_report,
+        "trust_region": trust_region,
         "warnings": warnings,
     }
     if args.out:

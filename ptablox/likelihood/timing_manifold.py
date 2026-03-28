@@ -184,6 +184,67 @@ class TimingManifoldLikelihood:
             "abs_loglike_error": float(abs(self.noise.loglike(rex) - self.noise.loglike(rloc))),
         }
 
+
+    def calibrate_trust_region(
+        self,
+        *,
+        steps: list[float] | tuple[float, ...] | np.ndarray | None = None,
+        max_local_loglike_error: float = 1.0,
+        direction: Array | None = None,
+    ) -> dict[str, Any]:
+        """Calibrate the local-linear trust region for timing moves.
+
+        The timing-manifold likelihood is only meant to be used locally.  This
+        routine compares local and exact no-fit residual likelihoods at a
+        deterministic ladder of scaled displacements and returns the largest
+        accepted step with |logL_exact - logL_local| below the supplied
+        threshold.  It does not call fit(); it only calls exact residual
+        evaluation through the residual engine.
+        """
+        if steps is None:
+            steps = [1.0e-4, 3.0e-4, 1.0e-3, 3.0e-3, 1.0e-2, 3.0e-2, 5.0e-2]
+        steps_arr = np.asarray(list(steps), dtype=float).reshape(-1)
+        if steps_arr.size == 0:
+            raise ValueError("trust-region step ladder may not be empty")
+        if np.any(~np.isfinite(steps_arr)) or np.any(steps_arr <= 0.0):
+            raise ValueError("trust-region steps must be finite and positive")
+        steps_arr = np.unique(np.sort(steps_arr))
+        if direction is None:
+            direction_vec = np.ones(self.ndim, dtype=float)
+        else:
+            direction_vec = np.asarray(direction, dtype=float).reshape(-1)
+            if direction_vec.size != self.ndim:
+                raise ValueError(f"expected direction of length {self.ndim}, got {direction_vec.size}")
+            if np.any(~np.isfinite(direction_vec)) or not np.any(direction_vec != 0.0):
+                raise ValueError("trust-region direction must be finite and nonzero")
+        table: list[dict[str, Any]] = []
+        accepted_steps: list[float] = []
+        maxerr = float(max_local_loglike_error)
+        for step in steps_arr:
+            z = self.anchor_z + float(step) * direction_vec
+            terr = self.trust_region_error(z)
+            accepted = bool(np.isfinite(terr["abs_loglike_error"]) and terr["abs_loglike_error"] <= maxerr)
+            row = {
+                "step": float(step),
+                "accepted": accepted,
+                **terr,
+            }
+            table.append(row)
+            if accepted:
+                accepted_steps.append(float(step))
+        best = max(accepted_steps) if accepted_steps else None
+        recommended = None if best is None else 0.3 * float(best)
+        return {
+            "accepted": bool(best is not None),
+            "max_step": None if best is None else float(best),
+            "recommended_proposal_scale": None if recommended is None else float(recommended),
+            "max_local_loglike_error": maxerr,
+            "direction": [float(x) for x in direction_vec],
+            "n_steps": int(steps_arr.size),
+            "exact_calls_used": int(steps_arr.size),
+            "table": table,
+        }
+
     def report(self) -> dict[str, Any]:
         fit_count = getattr(self.engine, "fit_count", None)
         return {

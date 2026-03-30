@@ -9,7 +9,7 @@ import numpy as np
 
 from .config import load_config, write_config
 from .io import ensure_dir, write_json, write_chain_npz, write_chain_csv, load_chain_npz
-from .diagnostics import acceptance_by_move, stage_counts, summarize_chain, posterior_summary, tune_suggestions, compare_summaries
+from .diagnostics import acceptance_by_move, stage_counts, summarize_chain, posterior_summary, tune_suggestions, compare_summaries, da_efficiency_report
 from .sampler import BlockedMetropolisWithinGibbs
 from .proposals.gaussian import GaussianBlockProposal
 
@@ -40,6 +40,67 @@ class CountingTarget:
 
     def counts(self) -> dict[str, int]:
         return {'loglike': int(self.n_loglike), 'logprior': int(self.n_logprior)}
+
+
+def _active_white_noise_metadata(names: list[str]) -> dict[str, Any]:
+    lower = [str(n).lower() for n in names]
+    return {
+        'has_efac': any('efac' in n for n in lower),
+        'has_equad': any('equad' in n for n in lower),
+        'has_tnequad': any('tnequad' in n for n in lower),
+        'has_t2equad': any('t2equad' in n for n in lower),
+        'active_white_parameter_names': [str(n) for n in names if any(tok in str(n).lower() for tok in ('efac','equad','tnequad','t2equad'))],
+        'note': 'derived from actual PTA parameter names, not only enterprise_extensions white_noise_block factory kwargs',
+    }
+
+
+def _timing_manifold_config_report(config: dict[str, Any], tmparams: list[str]) -> dict[str, Any] | None:
+    """Optional no-fit timing-manifold calibration metadata for run reports.
+
+    This does not replace the enterprise-backed sampler yet.  It records the
+    calibrated local timing trust region so tune/proposal code can make an
+    informed choice instead of using a blind fixed step.
+    """
+    sampler_cfg = config.get('sampler', {})
+    tm_cfg = sampler_cfg.get('timing_manifold', {})
+    if not isinstance(tm_cfg, dict) or not tm_cfg.get('enabled', False):
+        return None
+    data = config.get('data', {})
+    par = data.get('par') or data.get('parfile')
+    tim = data.get('tim') or data.get('timfile')
+    if not par or not tim or not tmparams:
+        return {'enabled': True, 'ok': False, 'reason': 'missing par/tim/timing_params'}
+    try:
+        from .timing import LibstempoResidualEngine
+        from .likelihood.woodbury import WoodburyGPLikelihood
+        from .likelihood.timing_manifold import TimingManifoldLikelihood
+        engine = LibstempoResidualEngine(par, tim, tmparams, maxobs=int(data.get('maxobs', 5000)))
+        r0 = engine.reference_residuals()
+        var = max(float(np.var(r0)), 1e-24)
+        noise = WoodburyGPLikelihood.diagonal(np.full(r0.size, var))
+        jac_eps = None
+        auto_eps_report = None
+        if bool(tm_cfg.get('auto_eps', True)):
+            jac_eps, auto_eps_report = engine.calibrate_eps(
+                initial_eps=tm_cfg.get('eps', None),
+                min_rms_delta_residual=float(tm_cfg.get('auto_eps_min_rms', 1e-11)),
+                max_eps=float(tm_cfg.get('auto_eps_max', 1.0)),
+                growth=float(tm_cfg.get('auto_eps_growth', 10.0)),
+            )
+        like = TimingManifoldLikelihood(engine, noise, jac_eps=jac_eps)
+        steps = tm_cfg.get('trust_steps', [1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 5e-2])
+        trust = like.calibrate_trust_region(steps=steps, max_local_loglike_error=float(tm_cfg.get('max_local_loglike_error', 1.0)))
+        return {
+            'enabled': True,
+            'ok': bool(trust.get('accepted') and not like.report().get('metric_rank_deficient')),
+            'auto_eps_report': auto_eps_report,
+            'trust_region': trust,
+            'manifold': like.report(),
+            'parameter_scales': engine.parameter_scale_report(),
+            'engine_fit_count': int(getattr(engine, 'fit_count', 0)),
+        }
+    except Exception as exc:
+        return {'enabled': True, 'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
 
 
 def build_full_timing_components_run(config: dict[str, Any]) -> BuiltRun:
@@ -107,6 +168,7 @@ def build_full_timing_components_run(config: dict[str, Any]) -> BuiltRun:
         'blocks': {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
         'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
         'initial_scales': proposal_scales(sampler),
+        'active_white_noise': _active_white_noise_metadata(pv.names),
     }
     return BuiltRun(model=model, pv=pv, target=target, sampler=sampler, timing_fast=timing_fast, metadata=metadata)
 
@@ -165,6 +227,7 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
         'blocks': {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
         'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
         'initial_scales': proposal_scales(sampler),
+        'active_white_noise': _active_white_noise_metadata(pv.names),
     })
     return BuiltRun(model=model, pv=pv, target=target, sampler=sampler, timing_fast=timing_fast, metadata=metadata)
 
@@ -310,6 +373,9 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
         'timing_params': tmparams,
         'default_param_names': sorted(default_params.keys()),
     }
+    tm_report = _timing_manifold_config_report(config, tmparams)
+    if tm_report is not None:
+        metadata['timing_manifold_calibration'] = tm_report
     return _build_sampler_from_model(config, model, pv, metadata)
 
 def build_run(config: dict[str, Any]) -> BuiltRun:
@@ -512,6 +578,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         'likelihood_calls': built.target.counts(),
         'acceptance_by_move': acc,
         'stage_counts': stage_counts(built.sampler.stats),
+        'da_efficiency': da_efficiency_report(stage_counts(built.sampler.stats)),
         'proposal_scales_final': scales,
         'tune_suggestions': tune_suggestions(acc, scales),
         'summary': summary,

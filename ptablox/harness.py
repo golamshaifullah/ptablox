@@ -9,7 +9,7 @@ import traceback
 
 import numpy as np
 
-from .diagnostics import acceptance_by_move, stage_counts, summarize_chain
+from .diagnostics import acceptance_by_move, stage_counts, da_efficiency_report, summarize_chain
 from .io import write_chain_npz, write_json
 from .proposals.gaussian import GaussianBlockProposal
 from .sampler import BlockedMetropolisWithinGibbs
@@ -312,6 +312,7 @@ def benchmark_synthetic(*, nlike: int = 100, niter: int = 100, seed: int = 123, 
         "finite_logpost": bool(np.all(np.isfinite(logpost))),
         "acceptance_by_move": acceptance_by_move(sampler.stats),
         "stage_counts": stage_counts(sampler.stats),
+        "da_efficiency": da_efficiency_report(stage_counts(sampler.stats)),
         "move_report": _move_report(sampler.stats),
         "final_logpost": float(logpost[-1]),
     }
@@ -350,6 +351,7 @@ def benchmark_config(config_path: str | Path, *, nlike: int = 100, niter: int = 
         "finite_logpost": bool(np.all(np.isfinite(logpost))),
         "acceptance_by_move": acceptance_by_move(built.sampler.stats),
         "stage_counts": stage_counts(built.sampler.stats),
+        "da_efficiency": da_efficiency_report(stage_counts(built.sampler.stats)),
         "move_report": _move_report(built.sampler.stats),
         "proposal_scales": proposal_scales(built.sampler),
         "metadata": built.metadata,

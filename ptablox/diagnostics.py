@@ -16,6 +16,27 @@ def stage_counts(stats) -> dict[str, int]:
         out[s.stage] += 1
     return dict(out)
 
+
+def da_efficiency_report(stage_counts_dict: dict[str, int] | None) -> dict[str, float | int | None]:
+    stage_counts_dict = {} if stage_counts_dict is None else dict(stage_counts_dict)
+    stage1 = int(stage_counts_dict.get("stage1", 0) or 0)
+    stage2 = int(stage_counts_dict.get("stage2", 0) or 0)
+    exact = int(stage_counts_dict.get("exact", 0) or 0)
+    prior = int(stage_counts_dict.get("prior", 0) or 0)
+    total = stage1 + stage2
+    return {
+        "stage1": stage1,
+        "stage2": stage2,
+        "exact": exact,
+        "prior": prior,
+        "da_total": total,
+        "stage1_fraction": None if total == 0 else float(stage1 / total),
+        "stage2_fraction": None if total == 0 else float(stage2 / total),
+        "exact_calls_per_da_attempt": None if total == 0 else float(exact / total),
+        "filtering_effective": None if total == 0 else bool((stage1 / total) >= 0.01),
+    }
+
+
 def summarize_chain(chain: np.ndarray, logpost: np.ndarray) -> dict[str, float | int]:
     chain = np.asarray(chain)
     logpost = np.asarray(logpost)

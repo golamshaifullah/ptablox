@@ -399,7 +399,15 @@ def make_single_pulsar_config(
                 'target_acceptance': 0.30,
                 'window': 250,
                 'min_scale': 1e-6,
-                'max_scale': 1.0,
+                'max_scale': 2.0,
+            },
+            'timing_manifold': {
+                'enabled': True,
+                'auto_eps': True,
+                'auto_trust_region': True,
+                'max_local_loglike_error': 1.0,
+                'trust_steps': [1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 5e-2],
+                'note': 'Calibration metadata only in v0.9.4; use ptablox tune for sampler scale updates.',
             },
         },
     }

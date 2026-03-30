@@ -1624,6 +1624,7 @@ def main(argv: list[str] | None = None) -> None:
         "plot": plot_run,
         "monitor": monitor_run,
         "diagnose": diagnose_cmd,
+        "tune": tune_config,
         "selftest": selftest_cmd,
         "benchmark": benchmark_cmd,
     }
@@ -1854,7 +1855,53 @@ def timing_manifold_check(argv: list[str] | None = None) -> None:
         raise SystemExit(1)
 
 
-# Final v0.9.2 command surface.
+
+def tune_config(argv: list[str] | None = None) -> None:
+    """Tune proposal scales from diagnostics or short pilot rounds."""
+    from .tuning import tune_from_diagnostics_file, tune_with_pilots
+    ap = argparse.ArgumentParser(description="Tune PTABlox proposal scales from a failed/short pilot or by running short pilot rounds")
+    ap.add_argument("config", help="Input PTABlox config")
+    ap.add_argument("--from-diagnostics", default=None, help="Existing diagnostics/diagnose JSON to use without running pilots")
+    ap.add_argument("--rounds", type=int, default=2, help="Pilot rounds when --from-diagnostics is omitted")
+    ap.add_argument("--niter", type=int, default=1000, help="Iterations per pilot round")
+    ap.add_argument("--out", required=True, help="Tuned config path to write")
+    ap.add_argument("--report", default=None, help="Tuning JSON report path")
+    ap.add_argument("--outdir-root", default=None, help="Directory root for pilot tuning rounds")
+    ap.add_argument("--target-low", type=float, default=0.20)
+    ap.add_argument("--target-high", type=float, default=0.60)
+    ap.add_argument("--min-scale", type=float, default=1e-8)
+    ap.add_argument("--max-scale", type=float, default=2.0)
+    ap.add_argument("--no-progress", action="store_true")
+    args = ap.parse_args(argv)
+    if args.from_diagnostics:
+        report = tune_from_diagnostics_file(
+            args.config,
+            args.from_diagnostics,
+            out_config=args.out,
+            out_report=args.report,
+            target_low=args.target_low,
+            target_high=args.target_high,
+            min_scale=args.min_scale,
+            max_scale=args.max_scale,
+        )
+    else:
+        report = tune_with_pilots(
+            args.config,
+            rounds=args.rounds,
+            niter=args.niter,
+            out_config=args.out,
+            out_report=args.report,
+            outdir_root=args.outdir_root,
+            target_low=args.target_low,
+            target_high=args.target_high,
+            min_scale=args.min_scale,
+            max_scale=args.max_scale,
+            progress=not args.no_progress,
+        )
+    print(json.dumps(report, indent=2, default=str))
+
+
+# Final v0.9.4 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:
@@ -1872,6 +1919,7 @@ def main(argv: list[str] | None = None) -> None:
         "plot": plot_run,
         "monitor": monitor_run,
         "diagnose": diagnose_cmd,
+        "tune": tune_config,
         "selftest": selftest_cmd,
         "benchmark": benchmark_cmd,
         "timing-manifold-check": timing_manifold_check,

@@ -150,10 +150,16 @@ def diagnose_run_dir(
     component_kwargs = meta.get("component_kwargs", []) if isinstance(meta, dict) else []
     names_have_t2 = any("log10_t2equad" in n or "log10_tnequad" in n for n in names)
     if names_have_t2:
-        for kw in component_kwargs:
-            if isinstance(kw, dict) and "tnequad" in kw and kw.get("tnequad") is False:
-                add_issue("warn", "metadata_tnequad_confusing", "Metadata reports tnequad=false while T2EQUAD parameters are active.")
-                break
+        active_white = meta.get("active_white_noise", {}) if isinstance(meta, dict) else {}
+        # v0.9.4: prefer actual PTA parameter-name metadata over the
+        # enterprise_extensions white_noise_block factory argument.  Some EPTA
+        # builds expose log10_t2equad even when the factory kwarg is named
+        # tnequad=False, so the old warning was misleading.
+        if not isinstance(active_white, dict) or not (active_white.get("has_t2equad") or active_white.get("has_tnequad") or active_white.get("has_equad")):
+            for kw in component_kwargs:
+                if isinstance(kw, dict) and "tnequad" in kw and kw.get("tnequad") is False:
+                    add_issue("warn", "metadata_tnequad_confusing", "Metadata reports tnequad=false while T2EQUAD parameters are active.")
+                    break
 
     status = "pass"
     if any(i["level"] == "fail" for i in issues):

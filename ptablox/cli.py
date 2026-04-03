@@ -1625,6 +1625,7 @@ def main(argv: list[str] | None = None) -> None:
         "monitor": monitor_run,
         "diagnose": diagnose_cmd,
         "tune": tune_config,
+        "prepare-run": prepare_run_cmd,
         "selftest": selftest_cmd,
         "benchmark": benchmark_cmd,
     }
@@ -1901,7 +1902,55 @@ def tune_config(argv: list[str] | None = None) -> None:
     print(json.dumps(report, indent=2, default=str))
 
 
-# Final v0.9.4 command surface.
+
+def prepare_run_cmd(argv: list[str] | None = None) -> None:
+    """Self-tune proposal mechanics with short pilots and write a ready config."""
+    from .tuning import prepare_run_with_pilots
+    ap = argparse.ArgumentParser(description="Prepare a PTABlox run by self-tuning proposal scales with short pilot rounds")
+    ap.add_argument("config", help="Input PTABlox config")
+    ap.add_argument("--out", required=True, help="Prepared/tuned config path to write")
+    ap.add_argument("--report", default=None, help="Self-tuning JSON report path")
+    ap.add_argument("--rounds", type=int, default=5, help="Maximum pilot tuning rounds")
+    ap.add_argument("--pilot-niter", type=int, default=1000, help="Iterations per pilot round")
+    ap.add_argument("--outdir-root", default=None, help="Directory root for pilot tuning round outputs")
+    ap.add_argument("--final-outdir", default=None, help="Run directory to put into the prepared config")
+    ap.add_argument("--final-name", default=None, help="Run name to put into the prepared config")
+    ap.add_argument("--final-niter", type=int, default=None, help="Production niter to put into the prepared config")
+    ap.add_argument("--final-burn", type=int, default=None, help="Production burn to put into the prepared config")
+    ap.add_argument("--target-low", type=float, default=0.20, help="Lower acceptable move acceptance for pilot mechanics")
+    ap.add_argument("--target-high", type=float, default=0.60, help="Upper acceptable move acceptance for pilot mechanics")
+    ap.add_argument("--target-stage1-min", type=float, default=0.10, help="Minimum delayed-acceptance stage-1 rejection fraction when DA is active")
+    ap.add_argument("--min-scale", type=float, default=1e-8)
+    ap.add_argument("--max-scale", type=float, default=2.0)
+    ap.add_argument("--no-progress", action="store_true")
+    ap.add_argument("--no-stop-when-ready", action="store_true", help="Run all rounds even if acceptance targets are reached early")
+    ap.add_argument("--clean-round-dirs", action="store_true", help="Delete stale pilot round directories before running each round")
+    args = ap.parse_args(argv)
+    report = prepare_run_with_pilots(
+        args.config,
+        rounds=args.rounds,
+        pilot_niter=args.pilot_niter,
+        out_config=args.out,
+        out_report=args.report,
+        outdir_root=args.outdir_root,
+        final_outdir=args.final_outdir,
+        final_name=args.final_name,
+        final_niter=args.final_niter,
+        final_burn=args.final_burn,
+        target_low=args.target_low,
+        target_high=args.target_high,
+        target_stage1_min=args.target_stage1_min,
+        min_scale=args.min_scale,
+        max_scale=args.max_scale,
+        progress=not args.no_progress,
+        stop_when_ready=not args.no_stop_when_ready,
+        clean_round_dirs=args.clean_round_dirs,
+    )
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("accepted"):
+        raise SystemExit(2)
+
+# Final v0.9.5 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:
@@ -1920,6 +1969,7 @@ def main(argv: list[str] | None = None) -> None:
         "monitor": monitor_run,
         "diagnose": diagnose_cmd,
         "tune": tune_config,
+        "prepare-run": prepare_run_cmd,
         "selftest": selftest_cmd,
         "benchmark": benchmark_cmd,
         "timing-manifold-check": timing_manifold_check,

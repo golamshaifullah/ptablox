@@ -1950,7 +1950,95 @@ def prepare_run_cmd(argv: list[str] | None = None) -> None:
     if not report.get("accepted"):
         raise SystemExit(2)
 
-# Final v0.9.5 command surface.
+
+
+def custom_backend_benchmark_cmd(argv: list[str] | None = None) -> None:
+    """Benchmark the custom Woodbury/timing-manifold backend on synthetic PTA-sized data."""
+    from .custom_backend import synthetic_backend_benchmark
+    ap = argparse.ArgumentParser(description="Benchmark custom PTABlox Woodbury/timing-manifold backend on synthetic PTA-sized data")
+    ap.add_argument("--nobs", type=int, default=3347)
+    ap.add_argument("--nfreq", type=int, default=10)
+    ap.add_argument("--n-eval", type=int, default=1000)
+    ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+    report = synthetic_backend_benchmark(nobs=args.nobs, nfreq=args.nfreq, n_eval=args.n_eval, seed=args.seed, out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def woodbury_check_cmd(argv: list[str] | None = None) -> None:
+    """Check custom Woodbury likelihood against a dense covariance calculation."""
+    from .custom_backend import woodbury_parity_check
+    ap = argparse.ArgumentParser(description="Check PTABlox Woodbury likelihood against dense Gaussian covariance math")
+    ap.add_argument("--nobs", type=int, default=128)
+    ap.add_argument("--ncoeff", type=int, default=12)
+    ap.add_argument("--seed", type=int, default=5678)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+    report = woodbury_parity_check(nobs=args.nobs, ncoeff=args.ncoeff, seed=args.seed, out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("ok"):
+        raise SystemExit(1)
+
+
+def evidence_laplace_cmd(argv: list[str] | None = None) -> None:
+    """Approximate evidence from an existing run directory via Laplace's method."""
+    from .evidence import laplace_evidence_from_run
+    ap = argparse.ArgumentParser(description="Approximate log evidence from an existing PTABlox chain using Laplace's method")
+    ap.add_argument("run_dir")
+    ap.add_argument("--burn", type=int, default=None)
+    ap.add_argument("--thin", type=int, default=1)
+    ap.add_argument("--max-params", type=int, default=None, help="Optional highest-variance parameter subset for a cheap diagnostic")
+    ap.add_argument("--jitter", type=float, default=1e-12)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+    report = laplace_evidence_from_run(args.run_dir, burn=args.burn, thin=args.thin, max_params=args.max_params, jitter=args.jitter, out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+
+
+def evidence_ti_cmd(argv: list[str] | None = None) -> None:
+    """Estimate evidence with thermodynamic integration over tempered chains."""
+    from .evidence import thermodynamic_integration_config, beta_grid
+    ap = argparse.ArgumentParser(description="Estimate log evidence with thermodynamic integration using exact PTABlox model evaluations")
+    ap.add_argument("config")
+    ap.add_argument("--n-beta", type=int, default=12)
+    ap.add_argument("--beta-grid", choices=["geometric", "linear", "sqrt"], default="geometric")
+    ap.add_argument("--betas", default=None, help="Comma-separated beta list; 0 and 1 are added if absent")
+    ap.add_argument("--niter", type=int, default=2000)
+    ap.add_argument("--burn", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=12345)
+    ap.add_argument("--out", default="evidence_ti.json")
+    ap.add_argument("--progress", action="store_true")
+    args = ap.parse_args(argv)
+    betas = None
+    if args.betas:
+        betas = [float(x) for x in str(args.betas).replace(";", ",").split(",") if x.strip()]
+    report = thermodynamic_integration_config(
+        args.config,
+        betas=betas,
+        n_beta=args.n_beta,
+        beta_grid_kind=args.beta_grid,
+        niter=args.niter,
+        burn=args.burn,
+        seed=args.seed,
+        out=args.out,
+        progress=args.progress,
+    )
+    print(json.dumps(report, indent=2, default=str))
+
+
+def evidence_check_cmd(argv: list[str] | None = None) -> None:
+    """Run a deterministic synthetic smoke check for evidence utilities."""
+    from .evidence import synthetic_evidence_check
+    ap = argparse.ArgumentParser(description="Run a synthetic smoke check of PTABlox evidence utilities")
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+    report = synthetic_evidence_check(out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("ok"):
+        raise SystemExit(1)
+
+# Final v0.10.0 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:
@@ -1973,6 +2061,11 @@ def main(argv: list[str] | None = None) -> None:
         "selftest": selftest_cmd,
         "benchmark": benchmark_cmd,
         "timing-manifold-check": timing_manifold_check,
+        "custom-backend-benchmark": custom_backend_benchmark_cmd,
+        "woodbury-check": woodbury_check_cmd,
+        "evidence-laplace": evidence_laplace_cmd,
+        "evidence-ti": evidence_ti_cmd,
+        "evidence-check": evidence_check_cmd,
     }
     if not argv or argv[0] in {"-h", "--help"}:
         print("PTABlox commands:")

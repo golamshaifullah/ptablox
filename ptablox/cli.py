@@ -2038,7 +2038,38 @@ def evidence_check_cmd(argv: list[str] | None = None) -> None:
     if not report.get("ok"):
         raise SystemExit(1)
 
-# Final v0.10.0 command surface.
+
+def fast_backend_check_cmd(argv: list[str] | None = None) -> None:
+    """Run a synthetic smoke check of the v0.11 fast sampler backend."""
+    from .custom_backend import fast_backend_synthetic_check
+    ap = argparse.ArgumentParser(description="Smoke-check the v0.11 fast single-pulsar Woodbury sampler backend on synthetic data")
+    ap.add_argument("--nobs", type=int, default=256)
+    ap.add_argument("--nfreq", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+    report = fast_backend_synthetic_check(nobs=args.nobs, nfreq=args.nfreq, seed=args.seed, out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("ok"):
+        raise SystemExit(1)
+
+
+def fast_backend_parity_cmd(argv: list[str] | None = None) -> None:
+    """Compare fast backend log likelihood to enterprise for a config."""
+    from .custom_backend import fast_backend_parity_config
+    ap = argparse.ArgumentParser(description="Compare v0.11 fast single-pulsar backend against enterprise log likelihood for a supported config")
+    ap.add_argument("config")
+    ap.add_argument("--n-draws", type=int, default=0, help="Additional local prior draws to compare after x0")
+    ap.add_argument("--seed", type=int, default=202611)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--allow-fail", action="store_true", help="Write report without nonzero exit on parity failure")
+    args = ap.parse_args(argv)
+    report = fast_backend_parity_config(args.config, n_draws=args.n_draws, seed=args.seed, out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("ok") and not args.allow_fail:
+        raise SystemExit(1)
+
+# Final v0.11.0 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:
@@ -2062,6 +2093,8 @@ def main(argv: list[str] | None = None) -> None:
         "benchmark": benchmark_cmd,
         "timing-manifold-check": timing_manifold_check,
         "custom-backend-benchmark": custom_backend_benchmark_cmd,
+        "fast-backend-check": fast_backend_check_cmd,
+        "fast-backend-parity": fast_backend_parity_cmd,
         "woodbury-check": woodbury_check_cmd,
         "evidence-laplace": evidence_laplace_cmd,
         "evidence-ti": evidence_ti_cmd,

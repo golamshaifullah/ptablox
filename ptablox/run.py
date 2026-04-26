@@ -378,15 +378,108 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
         metadata['timing_manifold_calibration'] = tm_report
     return _build_sampler_from_model(config, model, pv, metadata)
 
+
+def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
+    """Build the v0.11 fast single-pulsar white+RN+timing sampler.
+
+    This backend is intentionally narrow and bypasses enterprise inside the
+    likelihood loop.  It supports one pulsar with backend EFAC+T2EQUAD, red
+    noise powerlaw Fourier GP, and scaled nonlinear timing offsets.  Enterprise
+    remains the reference backend for unsupported components.
+    """
+    from .custom_backend import FastSinglePulsarWoodburyTarget
+
+    data = config.get('data', {})
+    model_cfg = config.get('model', {})
+    sampler_cfg = config.get('sampler', {})
+    run_cfg = config.get('run', {})
+    par = data.get('par') or data.get('parfile')
+    tim = data.get('tim') or data.get('timfile')
+    noise_json = data.get('noise_json') or data.get('noise')
+    if not par or not tim:
+        raise ValueError('fast backend requires config.data.par and config.data.tim')
+    pulsar = str(data.get('pulsar') or model_cfg.get('pulsar') or 'J0030+0451')
+    comps = model_cfg.get('components', {})
+    nl = comps.get('nonlinear_timing', {}) if isinstance(comps, dict) else {}
+    requested = list(nl.get('params', model_cfg.get('timing_params', ['F0', 'F1'])))
+    red_cfg = comps.get('red', {}) if isinstance(comps, dict) else {}
+    nfreq = red_cfg.get('nfreq', red_cfg.get('components', None))
+    if nfreq is None:
+        fb = model_cfg.get('frequency_bins', {}) if isinstance(model_cfg.get('frequency_bins', {}), dict) else {}
+        nfreq = fb.get('red', None)
+    if nfreq is None:
+        nfreq = int(model_cfg.get('nfreq', 10))
+    target0 = FastSinglePulsarWoodburyTarget.from_files(
+        par=par,
+        tim=tim,
+        noise_json=noise_json,
+        pulsar=pulsar,
+        nfreq=int(nfreq),
+        timing_params=requested,
+        maxobs=data.get('maxobs', None),
+    )
+    prior_source = 'fast_internal_uniforms'
+    if bool(sampler_cfg.get('fast_use_enterprise_priors', True)):
+        try:
+            ref_cfg = json.loads(json.dumps(config, default=str))
+            ref_cfg.setdefault('model', {})['kind'] = 'dr2_single_pulsar'
+            ref_cfg.pop('likelihood_backend', None)
+            ref_cfg.get('model', {}).pop('likelihood_backend', None)
+            ref_built = build_component_config_run(ref_cfg)
+            if list(ref_built.pv.names) == list(target0.pv.names):
+                target0.pv = ref_built.pv
+                target0._idx = {name: i for i, name in enumerate(target0.pv.names)}
+                prior_source = 'enterprise_parameter_vector'
+            else:
+                prior_source = 'fast_internal_uniforms_name_mismatch'
+        except Exception as exc:
+            prior_source = f'fast_internal_uniforms_enterprise_prior_unavailable:{type(exc).__name__}'
+    pv = target0.pv
+    target = CountingTarget(target0)
+    rng = np.random.default_rng(int(run_cfg.get('seed', 314159)))
+    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=rng)
+    scales = dict(sampler_cfg.get('scales', {}))
+    defaults = {'timing': float(sampler_cfg.get('timing_scale', 0.10)), 'white': 0.112, 'red': 0.9, 'other': 0.05}
+    for k, v in defaults.items():
+        scales.setdefault(k, v)
+    for block, idx in pv.blocks().items():
+        if len(idx) == 0:
+            continue
+        sampler.add_mh_move(block, GaussianBlockProposal(idx, np.eye(len(idx)), scale=float(scales.get(block, scales.get('other', 0.05)))))
+    metadata = {
+        'model_kind': 'fast_single_pulsar_woodbury',
+        'likelihood_backend': 'fast_single_pulsar_woodbury',
+        'backend_scope': 'single pulsar; backend EFAC+T2EQUAD; red-noise powerlaw; nonlinear timing offsets; no ECORR/DM/chrom/GWB',
+        'par': par,
+        'tim': tim,
+        'noise_json': noise_json,
+        'pulsar': pulsar,
+        'nobs': int(target0.toa_table.nobs),
+        'frequency_bins': {'red': int(nfreq), 'dm': None, 'chrom': None},
+        'component_kinds': ['nonlinear_timing', 'white', 'rn'],
+        'timing_params': list(requested),
+        'names': pv.names,
+        'blocks': {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
+        'initial_scales': proposal_scales(sampler),
+        'active_white_noise': _active_white_noise_metadata(pv.names),
+        'fast_backend_report_initial': target0.report(),
+        'fast_prior_source': prior_source,
+    }
+    return BuiltRun(model=target0, pv=pv, target=target, sampler=sampler, timing_fast=None, metadata=metadata)
+
 def build_run(config: dict[str, Any]) -> BuiltRun:
     kind = config.get('model', {}).get('kind', 'full_timing_components')
+    backend = config.get('likelihood_backend') or config.get('model', {}).get('likelihood_backend') or config.get('sampler', {}).get('likelihood_backend')
+    if kind in {'fast_single_pulsar_woodbury'} or backend in {'fast_single_pulsar_woodbury', 'fast'}:
+        return build_fast_single_pulsar_woodbury_run(config)
     if kind in {'full_timing_components'}:
         return build_full_timing_components_run(config)
     if kind in {'component_config', 'dr2_single_pulsar', 'j0030_dr2_redonly'}:
         return build_component_config_run(config)
     raise ValueError(
-        f'Unsupported v0.5.1 model kind: {kind!r}. Supported: '
-        'full_timing_components, component_config, dr2_single_pulsar, j0030_dr2_redonly'
+        f'Unsupported model kind/backend: kind={kind!r}, backend={backend!r}. Supported: '
+        'full_timing_components, component_config, dr2_single_pulsar, j0030_dr2_redonly, fast_single_pulsar_woodbury'
     )
 
 

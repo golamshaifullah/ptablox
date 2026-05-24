@@ -510,3 +510,356 @@ def fast_backend_parity_config(config_path: str | Path, *, n_draws: int = 0, see
     if out is not None:
         write_json(out, report)
     return report
+
+# ---- v0.11.1 parity-debug instrumentation ----
+def _summary_stats(arr: Any, *, max_items: int = 6) -> dict[str, Any]:
+    try:
+        a = np.asarray(arr, dtype=float)
+    except Exception as exc:
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+    flat = a.reshape(-1) if a.size else a.astype(float)
+    out: dict[str, Any] = {
+        "available": True,
+        "shape": list(a.shape),
+        "size": int(a.size),
+    }
+    if flat.size:
+        out.update({
+            "finite": bool(np.all(np.isfinite(flat))),
+            "min": float(np.nanmin(flat)),
+            "max": float(np.nanmax(flat)),
+            "mean": float(np.nanmean(flat)),
+            "std": float(np.nanstd(flat)),
+            "rms": float(np.sqrt(np.nanmean(flat * flat))),
+            "norm": float(np.linalg.norm(np.nan_to_num(flat))),
+            "head": [float(x) for x in flat[:max_items]],
+        })
+    else:
+        out.update({"finite": True, "head": []})
+    return out
+
+
+def _array_compare(a: Any, b: Any, *, name: str = "array") -> dict[str, Any]:
+    try:
+        aa = np.asarray(a, dtype=float)
+        bb = np.asarray(b, dtype=float)
+        if aa.shape != bb.shape:
+            return {"name": name, "available": True, "same_shape": False, "shape_a": list(aa.shape), "shape_b": list(bb.shape)}
+        d = aa - bb
+        return {
+            "name": name,
+            "available": True,
+            "same_shape": True,
+            "shape": list(aa.shape),
+            "max_absdiff": float(np.max(np.abs(d))) if d.size else 0.0,
+            "rms_absdiff": float(np.sqrt(np.mean(d.reshape(-1) ** 2))) if d.size else 0.0,
+            "norm_absdiff": float(np.linalg.norm(d.reshape(-1))) if d.size else 0.0,
+            "a_summary": _summary_stats(aa),
+            "b_summary": _summary_stats(bb),
+        }
+    except Exception as exc:
+        return {"name": name, "available": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _clip_delta(spec: ParameterSpec, x0_value: float, requested_delta: float) -> float:
+    lo, hi = float(spec.lower), float(spec.upper)
+    if not (np.isfinite(lo) and np.isfinite(hi) and hi > lo):
+        return float(requested_delta)
+    # Keep away from walls and preserve sign where possible.
+    delta = float(requested_delta)
+    candidate = float(x0_value) + delta
+    if lo < candidate < hi:
+        return delta
+    candidate = float(x0_value) - delta
+    if lo < candidate < hi:
+        return -delta
+    margin = 0.1 * (hi - lo)
+    target = min(max(float(x0_value), lo + margin), hi - margin)
+    return float(target - float(x0_value))
+
+
+def _default_debug_delta(name: str, spec: ParameterSpec) -> float:
+    lower = name.lower()
+    width = float(spec.upper) - float(spec.lower)
+    if "timing model_tmparams" in lower or "tmparams" in lower:
+        return 0.01
+    if "gamma" in lower:
+        return 0.5
+    if "log10_a" in lower or "log10_t2equad" in lower or "log10_tnequad" in lower or "equad" in lower:
+        return 0.5
+    if "efac" in lower:
+        return 0.2
+    if np.isfinite(width) and width > 0:
+        return 0.05 * width
+    return 0.1
+
+
+def _one_representative_by_kind(pv: ParameterVector) -> list[int]:
+    want: dict[str, int] = {}
+    for i, spec in enumerate(pv.specs):
+        n = spec.name.lower()
+        if "timing model_tmparams_0" in n:
+            want.setdefault("timing_F0", i)
+        elif "timing model_tmparams_1" in n:
+            want.setdefault("timing_F1", i)
+        elif "red_noise_log10_a" in n or "rn_log10_a" in n:
+            want.setdefault("red_log10_A", i)
+        elif "red_noise_gamma" in n or "rn_gamma" in n:
+            want.setdefault("red_gamma", i)
+        elif "efac" in n:
+            want.setdefault("white_efac", i)
+        elif "log10_t2equad" in n or "log10_tnequad" in n:
+            want.setdefault("white_equad", i)
+    order = ["timing_F0", "timing_F1", "red_log10_A", "red_gamma", "white_efac", "white_equad"]
+    return [want[k] for k in order if k in want]
+
+
+def _fast_x_from_enterprise_x(x_enterprise: Array, enterprise_names: list[str], fast_names: list[str]) -> Array:
+    index = {n: i for i, n in enumerate(enterprise_names)}
+    return np.array([x_enterprise[index[n]] for n in fast_names], dtype=float)
+
+
+def _enterprise_params_from_vector(pv: ParameterVector, x: Array) -> dict[str, Any]:
+    return pv.to_dict(np.asarray(x, dtype=float))
+
+
+def _try_call(obj: Any, method: str, *args: Any, **kwargs: Any) -> tuple[bool, Any, str | None]:
+    try:
+        fn = getattr(obj, method)
+    except Exception as exc:
+        return False, None, f"missing:{type(exc).__name__}: {exc}"
+    try:
+        return True, fn(*args, **kwargs), None
+    except Exception as exc:
+        return False, None, f"{type(exc).__name__}: {exc}"
+
+
+def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSinglePulsarWoodburyTarget, xf: Array) -> dict[str, Any]:
+    """Best-effort introspection of enterprise internals.
+
+    enterprise versions differ in private API details.  This function therefore
+    tries common SignalCollection accessors and records failures rather than
+    assuming one stable internal interface.  The report is deliberately verbose
+    because its purpose is to identify the first layer where parity fails.
+    """
+    out: dict[str, Any] = {"available": False, "notes": []}
+    try:
+        pta = getattr(built.model, "pta", None) or getattr(built.target, "pta", None)
+        scs = getattr(pta, "_signalcollections", None)
+        if not scs:
+            out["error"] = "enterprise PTA has no _signalcollections attribute or it is empty"
+            return out
+        sc = scs[0]
+        out["available"] = True
+        out["signal_collection_type"] = type(sc).__name__
+        out["signal_names"] = [str(getattr(s, "signal_name", type(s).__name__)) for s in getattr(sc, "_signals", [])]
+        # Common enterprise accessors.  Save summaries and compare when shape permits.
+        for method in ["get_basis", "get_ndiag", "get_phi", "get_phiinv", "get_TNT", "get_TNr"]:
+            ok, val, err = _try_call(sc, method, params)
+            rec: dict[str, Any] = {"available": bool(ok)}
+            if ok:
+                rec["summary"] = _summary_stats(val)
+                try:
+                    arr = np.asarray(val, dtype=float)
+                    if method == "get_basis":
+                        if arr.shape == fast.F.shape:
+                            rec["compare_fast_F"] = _array_compare(arr, fast.F, name="enterprise_basis_vs_fast_F")
+                        elif arr.T.shape == fast.F.shape:
+                            rec["compare_fast_F_transpose"] = _array_compare(arr.T, fast.F, name="enterprise_basis_T_vs_fast_F")
+                    elif method == "get_ndiag":
+                        rec["compare_fast_ndiag"] = _array_compare(arr, fast._white_ndiag(xf), name="enterprise_ndiag_vs_fast_ndiag")
+                except Exception as exc:
+                    rec["compare_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                rec["error"] = err
+            out[method] = rec
+    except Exception as exc:
+        out["available"] = False
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def fast_backend_debug_parity_config(
+    config_path: str | Path,
+    *,
+    seed: int = 202611,
+    n_draws: int = 3,
+    out: str | Path | None = None,
+) -> dict[str, Any]:
+    """Layer-by-layer debug report for enterprise-vs-fast parity failures.
+
+    This command is intentionally diagnostic.  It does not try to fix offsets or
+    make the fast backend usable.  It tells us whether the first visible failure
+    is parameter mapping, timing residuals, white-noise diagonal/masks, Fourier
+    design/PSD normalization, or Woodbury assembly.
+    """
+    from .config import load_config
+    from .run import build_component_config_run
+
+    cfg = load_config(config_path)
+    enterprise_cfg = json.loads(json.dumps(cfg, default=str))
+    enterprise_cfg.setdefault("model", {})["kind"] = "dr2_single_pulsar"
+    enterprise_cfg.pop("likelihood_backend", None)
+    enterprise_cfg.get("model", {}).pop("likelihood_backend", None)
+
+    built = build_component_config_run(enterprise_cfg)
+    fast = build_fast_target_from_config(cfg)
+    enterprise_names = list(built.pv.names)
+    fast_names = list(fast.pv.names)
+    missing_in_fast = [n for n in enterprise_names if n not in set(fast_names)]
+    extra_fast = [n for n in fast_names if n not in set(enterprise_names)]
+
+    report: dict[str, Any] = {
+        "ok": False,
+        "mode": "fast_backend_debug_parity",
+        "version_target": "0.11.1",
+        "scope": "diagnostic only; identifies first layer of enterprise-vs-fast mismatch",
+        "config": str(config_path),
+        "name_mapping": {
+            "enterprise_n_params": len(enterprise_names),
+            "fast_n_params": len(fast_names),
+            "missing_in_fast": missing_in_fast,
+            "extra_fast": extra_fast,
+            "same_order": enterprise_names == fast_names,
+        },
+        "fast_backend_report_initial": fast.report(),
+        "enterprise_metadata": getattr(built, "metadata", {}),
+    }
+
+    if missing_in_fast or extra_fast:
+        report["first_failing_layer"] = "parameter_name_mapping"
+        if out is not None:
+            write_json(out, report)
+        return report
+
+    rng = np.random.default_rng(int(seed))
+    x0e = np.asarray(built.pv.x0, dtype=float)
+    x0f = _fast_x_from_enterprise_x(x0e, enterprise_names, fast_names)
+    params0 = _enterprise_params_from_vector(built.pv, x0e)
+    ll_e0 = float(built.target.loglike(x0e))
+    ll_f0 = float(fast.loglike(x0f))
+    offset0 = float(ll_f0 - ll_e0)
+
+    # Fast-side layer summaries at x0.
+    z0 = fast._timing_z(x0f)
+    r0 = fast._residuals(z0)
+    ndiag0 = fast._white_ndiag(x0f)
+    phi0 = fast._red_phi(x0f)
+    noise0 = fast.noise_likelihood(x0f)
+    report["x0"] = {
+        "enterprise_loglike": ll_e0,
+        "fast_loglike": ll_f0,
+        "difference_fast_minus_enterprise": offset0,
+        "fast_logprior": float(fast.logprior(x0f)),
+        "enterprise_logprior": float(built.target.logprior(x0e)),
+        "fast_timing_z": [float(v) for v in z0],
+        "fast_residual_summary": _summary_stats(r0),
+        "fast_white_ndiag_summary": _summary_stats(ndiag0),
+        "fast_red_phi_summary": _summary_stats(phi0),
+        "fast_fourier_design_summary": _summary_stats(fast.F),
+        "fast_fourier_freq_summary": _summary_stats(fast.Ffreqs),
+        "fast_logdetC": float(noise0.logdetC),
+        "fast_quad": float(noise0.quad(r0)),
+        "enterprise_introspection": _enterprise_introspection(built, params0, fast, x0f),
+    }
+
+    # Backend mask diagnostics.
+    backend_rows = []
+    for b in fast.backend_labels:
+        mask = fast.backend_masks[b]
+        backend_rows.append({
+            "backend": b,
+            "n_toa": int(np.sum(mask)),
+            "err_sec_summary": _summary_stats(fast.err_sec[mask]),
+            "ndiag_summary_at_x0": _summary_stats(ndiag0[mask]),
+        })
+    report["backend_masks"] = backend_rows
+
+    # Targeted one-parameter perturbations.
+    rows: list[dict[str, Any]] = []
+    candidate_indices = _one_representative_by_kind(built.pv)
+    for idx in candidate_indices:
+        spec = built.pv.specs[int(idx)]
+        req_delta = _default_debug_delta(spec.name, spec)
+        delta = _clip_delta(spec, x0e[int(idx)], req_delta)
+        xe = x0e.copy(); xe[int(idx)] += delta
+        xf = _fast_x_from_enterprise_x(xe, enterprise_names, fast_names)
+        le = float(built.target.loglike(xe))
+        lf = float(fast.loglike(xf))
+        row = {
+            "label": f"perturb:{spec.name}",
+            "parameter": spec.name,
+            "block": spec.block,
+            "delta": float(delta),
+            "enterprise_loglike": le,
+            "fast_loglike": lf,
+            "enterprise_delta_loglike_from_x0": float(le - ll_e0),
+            "fast_delta_loglike_from_x0": float(lf - ll_f0),
+            "delta_loglike_mismatch_fast_minus_enterprise": float((lf - ll_f0) - (le - ll_e0)),
+            "difference_fast_minus_enterprise": float(lf - le),
+            "difference_minus_x0_offset": float((lf - le) - offset0),
+        }
+        # Add fast component-change summaries for the perturbed vector.
+        try:
+            z = fast._timing_z(xf)
+            r = fast._residuals(z)
+            nd = fast._white_ndiag(xf)
+            ph = fast._red_phi(xf)
+            row["fast_residual_change"] = _array_compare(r, r0, name="fast_residual_perturb_minus_x0")
+            row["fast_ndiag_change"] = _array_compare(nd, ndiag0, name="fast_ndiag_perturb_minus_x0")
+            row["fast_phi_change"] = _array_compare(ph, phi0, name="fast_phi_perturb_minus_x0")
+        except Exception as exc:
+            row["fast_component_change_error"] = f"{type(exc).__name__}: {exc}"
+        rows.append(row)
+
+    # A few random local draws to retain the previous parity summary in the debug report.
+    draw_rows: list[dict[str, Any]] = []
+    for k in range(int(n_draws)):
+        vals = []
+        for spec in built.pv.specs:
+            lo, hi = float(spec.lower), float(spec.upper)
+            width = min(0.10 * (hi - lo), max(1e-6, abs(float(spec.initial)) * 0.05 + 0.01))
+            vals.append(float(np.clip(float(spec.initial) + rng.normal(scale=width), lo, hi)))
+        xe = np.asarray(vals, dtype=float)
+        xf = _fast_x_from_enterprise_x(xe, enterprise_names, fast_names)
+        le = float(built.target.loglike(xe))
+        lf = float(fast.loglike(xf))
+        draw_rows.append({
+            "label": f"draw_{k+1}",
+            "enterprise_loglike": le,
+            "fast_loglike": lf,
+            "difference_fast_minus_enterprise": float(lf - le),
+            "difference_minus_x0_offset": float((lf - le) - offset0),
+        })
+
+    report["targeted_perturbations"] = rows
+    report["random_draws"] = draw_rows
+    mismatches = [abs(float(r["difference_minus_x0_offset"])) for r in rows + draw_rows]
+    report["max_parameter_dependent_absdiff_after_offset"] = float(max(mismatches)) if mismatches else 0.0
+
+    # Heuristic first-failing-layer summary.  It is deliberately conservative.
+    layer = "unknown"
+    # If timing perturbations have huge mismatch, that is probably the first fix.
+    timing_bad = [r for r in rows if r.get("block") == "timing" and abs(float(r.get("difference_minus_x0_offset", 0.0))) > 1e-3]
+    white_bad = [r for r in rows if r.get("block") == "white" and abs(float(r.get("difference_minus_x0_offset", 0.0))) > 1e-3]
+    red_bad = [r for r in rows if r.get("block") == "red" and abs(float(r.get("difference_minus_x0_offset", 0.0))) > 1e-3]
+    if timing_bad:
+        layer = "timing_parameter_mapping_or_residuals"
+    elif white_bad:
+        layer = "white_noise_masks_or_t2equad_convention"
+    elif red_bad:
+        layer = "red_noise_fourier_or_psd_normalization"
+    elif report["max_parameter_dependent_absdiff_after_offset"] > 1e-3:
+        layer = "combined_woodbury_or_unclassified"
+    else:
+        layer = "no_parameter_dependent_drift_detected_constant_offset_only"
+    report["first_failing_layer_guess"] = layer
+    report["ok"] = bool(report["max_parameter_dependent_absdiff_after_offset"] < 1.0e-4)
+    report["notes"] = [
+        "Do not use fast backend for inference unless ok=true or the only discrepancy is a proven constant offset.",
+        "If first_failing_layer_guess is timing_parameter_mapping_or_residuals, inspect timing physical/scaled coordinates and residual_change rows first.",
+        "Enterprise introspection uses private enterprise APIs when available; missing methods are reported, not fatal.",
+    ]
+    if out is not None:
+        write_json(out, report)
+    return report

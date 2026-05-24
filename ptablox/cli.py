@@ -2069,7 +2069,23 @@ def fast_backend_parity_cmd(argv: list[str] | None = None) -> None:
     if not report.get("ok") and not args.allow_fail:
         raise SystemExit(1)
 
-# Final v0.11.0 command surface.
+
+def fast_backend_debug_parity_cmd(argv: list[str] | None = None) -> None:
+    """Layer-by-layer debug report for fast-vs-enterprise parity failures."""
+    from .custom_backend import fast_backend_debug_parity_config
+    ap = argparse.ArgumentParser(description="Debug v0.11 fast single-pulsar backend parity layer by layer")
+    ap.add_argument("config")
+    ap.add_argument("--n-draws", type=int, default=3, help="Additional random local draws after targeted one-parameter perturbations")
+    ap.add_argument("--seed", type=int, default=202611)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--allow-fail", action="store_true", help="Write report without nonzero exit on debug parity failure")
+    args = ap.parse_args(argv)
+    report = fast_backend_debug_parity_config(args.config, n_draws=args.n_draws, seed=args.seed, out=args.out)
+    print(json.dumps(report, indent=2, default=str))
+    if not report.get("ok") and not args.allow_fail:
+        raise SystemExit(1)
+
+# Final v0.11.1 command surface.
 def main(argv: list[str] | None = None) -> None:
     import sys
     if argv is None:
@@ -2095,6 +2111,7 @@ def main(argv: list[str] | None = None) -> None:
         "custom-backend-benchmark": custom_backend_benchmark_cmd,
         "fast-backend-check": fast_backend_check_cmd,
         "fast-backend-parity": fast_backend_parity_cmd,
+        "fast-backend-debug-parity": fast_backend_debug_parity_cmd,
         "woodbury-check": woodbury_check_cmd,
         "evidence-laplace": evidence_laplace_cmd,
         "evidence-ti": evidence_ti_cmd,

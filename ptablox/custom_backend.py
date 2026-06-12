@@ -267,8 +267,9 @@ class FastSinglePulsarWoodburyTarget:
         if toa_table.nobs != engine.reference_residuals().size:
             raise ValueError(f"tim parser/libstempo TOA mismatch: {toa_table.nobs} vs {engine.reference_residuals().size}")
         toas_mjd = np.asarray(getattr(engine, "t2pulsar").toas(), dtype=float)[getattr(engine, "_order")]
-        self.toas_seconds = (toas_mjd - np.min(toas_mjd)) * 86400.0
-        self.F, self.Ffreqs = fourier_design_red(self.toas_seconds, self.nfreq)
+        self.toas_seconds = toas_mjd * 86400.0
+        self.Tspan_seconds = float((np.max(toas_mjd) - np.min(toas_mjd)) * 86400.0)
+        self.F, self.Ffreqs = fourier_design_red(self.toas_seconds, self.nfreq, Tspan=self.Tspan_seconds)
         self.backend_labels = sorted(set(str(x) for x in toa_table.backend))
         self.backend_masks = {b: (toa_table.backend.astype(str) == b) for b in self.backend_labels}
         self.err_sec = np.asarray(toa_table.err_us, dtype=float) * 1.0e-6
@@ -329,7 +330,7 @@ class FastSinglePulsarWoodburyTarget:
             efac = float(x[self._idx[efac_name]]) if efac_name in self._idx else 1.0
             logeq = float(x[self._idx[equad_name]]) if equad_name in self._idx else -30.0
             equad = 10.0 ** logeq
-            ndiag[mask] = (efac * self.err_sec[mask]) ** 2 + equad ** 2
+            ndiag[mask] = (efac ** 2) * (self.err_sec[mask] ** 2 + equad ** 2)
         return ndiag
 
     def _red_phi(self, x: Array) -> Array:
@@ -356,6 +357,9 @@ class FastSinglePulsarWoodburyTarget:
             "nobs": int(self.toa_table.nobs),
             "nfreq": int(self.nfreq),
             "ncoeff": int(self.F.shape[1]),
+            "Tspan_seconds": float(getattr(self, "Tspan_seconds", np.ptp(self.toas_seconds))),
+            "fourier_time_origin": "absolute_mjd_seconds_enterprise_convention",
+            "white_noise_convention": "T2EQUAD: efac^2 * (toaerr^2 + equad^2)",
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),

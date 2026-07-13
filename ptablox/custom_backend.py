@@ -260,19 +260,32 @@ class FastSinglePulsarWoodburyTarget:
     ):
         self.pv = pv
         self.engine = engine
-        self.toa_table = toa_table
         self.pulsar = str(pulsar)
         self.nfreq = int(nfreq)
         self.timing_params = list(timing_params)
         if toa_table.nobs != engine.reference_residuals().size:
             raise ValueError(f"tim parser/libstempo TOA mismatch: {toa_table.nobs} vs {engine.reference_residuals().size}")
-        toas_mjd = np.asarray(getattr(engine, "t2pulsar").toas(), dtype=float)[getattr(engine, "_order")]
+        # Keep the fast white-noise arrays in the same TOA order used by
+        # libstempo/enterprise.  The raw FORMAT-1 tim rows are in input order;
+        # LibstempoResidualEngine._order is the stable order applied to
+        # residuals and enterprise basis matrices.  Sorting the parsed tim table
+        # independently can permute duplicated/near-duplicated TOAs and break
+        # ndiag parity even when the multiset of values is correct.
+        order = np.asarray(getattr(engine, "_order", np.arange(toa_table.nobs)), dtype=int)
+        self.toa_table = TimToaTable(
+            mjd=np.asarray(toa_table.mjd, dtype=float)[order],
+            freq_mhz=np.asarray(toa_table.freq_mhz, dtype=float)[order],
+            err_us=np.asarray(toa_table.err_us, dtype=float)[order],
+            backend=np.asarray(toa_table.backend, dtype=object)[order],
+        )
+        toas_mjd = np.asarray(getattr(engine, "t2pulsar").toas(), dtype=float)[order]
         self.toas_seconds = toas_mjd * 86400.0
         self.Tspan_seconds = float((np.max(toas_mjd) - np.min(toas_mjd)) * 86400.0)
         self.F, self.Ffreqs = fourier_design_red(self.toas_seconds, self.nfreq, Tspan=self.Tspan_seconds)
-        self.backend_labels = sorted(set(str(x) for x in toa_table.backend))
-        self.backend_masks = {b: (toa_table.backend.astype(str) == b) for b in self.backend_labels}
-        self.err_sec = np.asarray(toa_table.err_us, dtype=float) * 1.0e-6
+        self.backend_labels = sorted(set(str(x) for x in self.toa_table.backend))
+        self.backend_masks = {b: (self.toa_table.backend.astype(str) == b) for b in self.backend_labels}
+        self.err_sec = np.asarray(self.toa_table.err_us, dtype=float) * 1.0e-6
+        self._toa_order_source = "libstempo_order_applied_to_unsorted_tim_rows"
         self._idx = {name: i for i, name in enumerate(pv.names)}
         self._timing_indices = [self._idx[_timing_scalar_name(self.pulsar, i)] for i in range(len(self.timing_params))]
         self._last_timing_z: Array | None = None
@@ -295,8 +308,31 @@ class FastSinglePulsarWoodburyTarget:
     ) -> "FastSinglePulsarWoodburyTarget":
         timing_params = list(timing_params or ["F0", "F1"])
         noise = json.loads(Path(noise_json).read_text()) if noise_json else {}
-        table = read_tim_toa_table(tim)
+        # Parse the tim file in raw input order and apply libstempo's order in
+        # __init__.  This is required for index-by-index parity with enterprise
+        # get_ndiag/get_basis.
+        table = read_tim_toa_table(tim, sort_toas=False)
         engine = LibstempoResidualEngine(par, tim, timing_params, maxobs=maxobs, scales=scales)
+        # enterprise_extensions.timing_block uses the timing-parameter errors in
+        # psr.tmparams_orig as the natural scale for dimensionless tmparams.  The
+        # generic timing-manifold backend deliberately uses safer registry scales,
+        # but the fast enterprise-parity backend must mirror enterprise.
+        timing_scale_report = []
+        for p in timing_params:
+            try:
+                err = abs(float(engine.t2pulsar[p].err))
+            except Exception:
+                err = float("nan")
+            if np.isfinite(err) and err > 0.0:
+                engine._scales[p] = float(err)
+                engine._scale_sources[p] = "parfile_error_enterprise_tmparams_orig"
+            timing_scale_report.append({
+                "name": p,
+                "scale": float(engine._scales[p]),
+                "source": str(engine._scale_sources.get(p, "unknown")),
+                "parfile_error": None if not np.isfinite(err) else float(err),
+            })
+        engine._fast_enterprise_timing_scale_report = timing_scale_report
         pv = make_fast_single_pulsar_parameter_vector(pulsar, table.backend, noise, timing_params=timing_params)
         return cls(pv=pv, engine=engine, toa_table=table, pulsar=pulsar, nfreq=nfreq, timing_params=timing_params)
 
@@ -359,7 +395,10 @@ class FastSinglePulsarWoodburyTarget:
             "ncoeff": int(self.F.shape[1]),
             "Tspan_seconds": float(getattr(self, "Tspan_seconds", np.ptp(self.toas_seconds))),
             "fourier_time_origin": "absolute_mjd_seconds_enterprise_convention",
+            "toa_order_source": str(getattr(self, "_toa_order_source", "unknown")),
             "white_noise_convention": "T2EQUAD: efac^2 * (toaerr^2 + equad^2)",
+            "timing_scale_convention": "enterprise_tmparams_orig_parfile_errors_when_available",
+            "timing_scale_report": list(getattr(self.engine, "_fast_enterprise_timing_scale_report", [])),
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),
@@ -672,6 +711,22 @@ def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSing
                             rec["compare_fast_F_transpose"] = _array_compare(arr.T, fast.F, name="enterprise_basis_T_vs_fast_F")
                     elif method == "get_ndiag":
                         rec["compare_fast_ndiag"] = _array_compare(arr, fast._white_ndiag(xf), name="enterprise_ndiag_vs_fast_ndiag")
+                    elif method == "get_TNT":
+                        try:
+                            nd = fast._white_ndiag(xf)
+                            # TNT = F^T N^{-1} F for the red basis.
+                            fast_tnt = fast.F.T @ (fast.F / nd[:, None])
+                            rec["compare_fast_TNT"] = _array_compare(arr, fast_tnt, name="enterprise_TNT_vs_fast_TNT")
+                        except Exception as exc:
+                            rec["compare_fast_TNT_error"] = f"{type(exc).__name__}: {exc}"
+                    elif method == "get_TNr":
+                        try:
+                            nd = fast._white_ndiag(xf)
+                            rr = fast._residuals(fast._timing_z(xf))
+                            fast_tnr = fast.F.T @ (rr / nd)
+                            rec["compare_fast_TNr"] = _array_compare(arr, fast_tnr, name="enterprise_TNr_vs_fast_TNr")
+                        except Exception as exc:
+                            rec["compare_fast_TNr_error"] = f"{type(exc).__name__}: {exc}"
                 except Exception as exc:
                     rec["compare_error"] = f"{type(exc).__name__}: {exc}"
             else:
@@ -716,7 +771,7 @@ def fast_backend_debug_parity_config(
     report: dict[str, Any] = {
         "ok": False,
         "mode": "fast_backend_debug_parity",
-        "version_target": "0.11.1",
+        "version_target": "0.11.3",
         "scope": "diagnostic only; identifies first layer of enterprise-vs-fast mismatch",
         "config": str(config_path),
         "name_mapping": {

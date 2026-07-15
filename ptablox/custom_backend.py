@@ -305,6 +305,7 @@ class FastSinglePulsarWoodburyTarget:
         timing_params: list[str] | None = None,
         maxobs: int | None = None,
         scales: dict[str, float] | None = None,
+        dofit: bool = True,
     ) -> "FastSinglePulsarWoodburyTarget":
         timing_params = list(timing_params or ["F0", "F1"])
         noise = json.loads(Path(noise_json).read_text()) if noise_json else {}
@@ -312,7 +313,7 @@ class FastSinglePulsarWoodburyTarget:
         # __init__.  This is required for index-by-index parity with enterprise
         # get_ndiag/get_basis.
         table = read_tim_toa_table(tim, sort_toas=False)
-        engine = LibstempoResidualEngine(par, tim, timing_params, maxobs=maxobs, scales=scales)
+        engine = LibstempoResidualEngine(par, tim, timing_params, maxobs=maxobs, scales=scales, dofit=dofit)
         # enterprise_extensions.timing_block uses the timing-parameter errors in
         # psr.tmparams_orig as the natural scale for dimensionless tmparams.  The
         # generic timing-manifold backend deliberately uses safer registry scales,
@@ -396,6 +397,9 @@ class FastSinglePulsarWoodburyTarget:
             "Tspan_seconds": float(getattr(self, "Tspan_seconds", np.ptp(self.toas_seconds))),
             "fourier_time_origin": "absolute_mjd_seconds_enterprise_convention",
             "toa_order_source": str(getattr(self, "_toa_order_source", "unknown")),
+            "libstempo_load_dofit_requested": bool(getattr(self.engine, "_libstempo_dofit_requested", False)),
+            "libstempo_load_dofit_applied": bool(getattr(self.engine, "_libstempo_dofit_applied", False)),
+            "libstempo_load_kwargs": dict(getattr(self.engine, "_libstempo_load_kwargs", {})),
             "white_noise_convention": "T2EQUAD: efac^2 * (toaerr^2 + equad^2)",
             "timing_scale_convention": "enterprise_tmparams_orig_parfile_errors_when_available",
             "timing_scale_report": list(getattr(self.engine, "_fast_enterprise_timing_scale_report", [])),
@@ -771,7 +775,7 @@ def fast_backend_debug_parity_config(
     report: dict[str, Any] = {
         "ok": False,
         "mode": "fast_backend_debug_parity",
-        "version_target": "0.11.3",
+        "version_target": __import__("ptablox").__version__,
         "scope": "diagnostic only; identifies first layer of enterprise-vs-fast mismatch",
         "config": str(config_path),
         "name_mapping": {

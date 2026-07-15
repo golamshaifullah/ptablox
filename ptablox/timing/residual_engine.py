@@ -173,15 +173,18 @@ class LibstempoResidualEngine:
     reads residuals, and restores the reference values.  It does not call fit().
     """
 
-    def __init__(self, parfile: str | Path, timfile: str | Path, timing_params: list[str], *, maxobs: int | None = None, scales: dict[str, float] | None = None, sort_toas: bool = True):
+    def __init__(self, parfile: str | Path, timfile: str | Path, timing_params: list[str], *, maxobs: int | None = None, scales: dict[str, float] | None = None, sort_toas: bool = True, dofit: bool = True):
         import libstempo as T
 
         self.parfile = str(Path(parfile))
         self.timfile = str(Path(timfile))
-        kwargs = {}
+        kwargs = {"dofit": bool(dofit)}
         if maxobs is not None:
             kwargs["maxobs"] = int(maxobs)
+        self._libstempo_load_kwargs = dict(kwargs)
+        self._libstempo_dofit_requested = bool(dofit)
         self.t2pulsar = T.tempopulsar(parfile=self.parfile, timfile=self.timfile, **kwargs)
+        self._libstempo_dofit_applied = bool(kwargs.get("dofit", False))
         self.name = str(getattr(self.t2pulsar, "name", ""))
         available = {str(p) for p in self.t2pulsar.pars()}
         missing = [p for p in timing_params if p not in available]

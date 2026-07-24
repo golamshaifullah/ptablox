@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Protocol, Any
 import numpy as np
 
+from ..libstempo_utils import libstempo_loader_report
+
 from .registry import (
     default_timing_scale,
     default_timing_eps,
@@ -185,6 +187,13 @@ class LibstempoResidualEngine:
         self._libstempo_dofit_requested = bool(dofit)
         self.t2pulsar = T.tempopulsar(parfile=self.parfile, timfile=self.timfile, **kwargs)
         self._libstempo_dofit_applied = bool(kwargs.get("dofit", False))
+        self._libstempo_loader_report = libstempo_loader_report(
+            parfile=self.parfile,
+            timfile=self.timfile,
+            call_kwargs=kwargs,
+            t2pulsar=self.t2pulsar,
+            loader_label="fast_libstempo_residual_engine",
+        )
         self.name = str(getattr(self.t2pulsar, "name", ""))
         available = {str(p) for p in self.t2pulsar.pars()}
         missing = [p for p in timing_params if p not in available]

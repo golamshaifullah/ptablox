@@ -11,6 +11,7 @@ from .likelihood.woodbury import WoodburyGPLikelihood
 from .timing.residual_engine import ArrayResidualEngine
 from .likelihood.timing_manifold import TimingManifoldLikelihood
 from .io import write_json
+from .libstempo_utils import compare_loader_reports, libstempo_kwargs_from_config
 
 
 def synthetic_backend_benchmark(*, nobs: int = 3347, nfreq: int = 10, n_eval: int = 1000, seed: int = 1234, out: str | Path | None = None) -> dict[str, Any]:
@@ -400,6 +401,7 @@ class FastSinglePulsarWoodburyTarget:
             "libstempo_load_dofit_requested": bool(getattr(self.engine, "_libstempo_dofit_requested", False)),
             "libstempo_load_dofit_applied": bool(getattr(self.engine, "_libstempo_dofit_applied", False)),
             "libstempo_load_kwargs": dict(getattr(self.engine, "_libstempo_load_kwargs", {})),
+            "libstempo_loader_report": getattr(self.engine, "_libstempo_loader_report", None),
             "white_noise_convention": "T2EQUAD: efac^2 * (toaerr^2 + equad^2)",
             "timing_scale_convention": "enterprise_tmparams_orig_parfile_errors_when_available",
             "timing_scale_report": list(getattr(self.engine, "_fast_enterprise_timing_scale_report", [])),
@@ -487,6 +489,7 @@ def build_fast_target_from_config(config: dict[str, Any]) -> FastSinglePulsarWoo
         fb = model_cfg.get("frequency_bins", {}) if isinstance(model_cfg.get("frequency_bins", {}), dict) else {}
         nfreq = fb.get("red", model_cfg.get("nfreq", 10))
     timing_params = list(nl_cfg.get("params", model_cfg.get("timing_params", ["F0", "F1"])))
+    load_kwargs = libstempo_kwargs_from_config(data, default_maxobs=data.get("maxobs", None), default_dofit=True)
     return FastSinglePulsarWoodburyTarget.from_files(
         par=data.get("par") or data.get("parfile"),
         tim=data.get("tim") or data.get("timfile"),
@@ -494,7 +497,8 @@ def build_fast_target_from_config(config: dict[str, Any]) -> FastSinglePulsarWoo
         pulsar=str(data.get("pulsar") or model_cfg.get("pulsar") or "J0030+0451"),
         nfreq=int(nfreq),
         timing_params=timing_params,
-        maxobs=data.get("maxobs", None),
+        maxobs=load_kwargs.get("maxobs", data.get("maxobs", None)),
+        dofit=bool(load_kwargs.get("dofit", True)),
     )
 
 
@@ -788,6 +792,19 @@ def fast_backend_debug_parity_config(
         "fast_backend_report_initial": fast.report(),
         "enterprise_metadata": getattr(built, "metadata", {}),
     }
+    try:
+        enterprise_loader = dict(getattr(built, "metadata", {}).get("libstempo_loader_report", {}))
+        fast_loader = dict(fast.report().get("libstempo_loader_report", {}))
+        report["libstempo_loader_consistency"] = compare_loader_reports(
+            enterprise_loader,
+            fast_loader,
+            name_a="enterprise_reference",
+            name_b="fast_backend",
+        )
+        report["enterprise_libstempo_loader_report"] = enterprise_loader
+        report["fast_libstempo_loader_report"] = fast_loader
+    except Exception as exc:
+        report["libstempo_loader_consistency"] = {"error": f"{type(exc).__name__}: {exc}"}
 
     if missing_in_fast or extra_fast:
         report["first_failing_layer"] = "parameter_name_mapping"

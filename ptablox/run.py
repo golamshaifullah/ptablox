@@ -12,6 +12,7 @@ from .io import ensure_dir, write_json, write_chain_npz, write_chain_csv, load_c
 from .diagnostics import acceptance_by_move, stage_counts, summarize_chain, posterior_summary, tune_suggestions, compare_summaries, da_efficiency_report
 from .sampler import BlockedMetropolisWithinGibbs
 from .proposals.gaussian import GaussianBlockProposal
+from .libstempo_utils import libstempo_kwargs_from_config, libstempo_loader_report
 
 
 @dataclass
@@ -261,13 +262,21 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
     tim = data.get('tim') or data.get('timfile')
     if not par or not tim:
         raise ValueError('config.data.par/config.data.tim are required')
-    maxobs = int(data.get('maxobs', 5000))
+    load_kwargs = libstempo_kwargs_from_config(data, default_maxobs=5000, default_dofit=True)
+    maxobs = int(load_kwargs.get('maxobs', data.get('maxobs', 5000)))
     noise_json = data.get('noise_json') or data.get('noise')
     default_params: dict[str, Any] = {}
     if noise_json:
         default_params = json.loads(Path(noise_json).read_text())
 
-    t2p = T.tempopulsar(parfile=par, timfile=tim, maxobs=maxobs)
+    t2p = T.tempopulsar(parfile=par, timfile=tim, **load_kwargs)
+    enterprise_loader_report = libstempo_loader_report(
+        parfile=par,
+        timfile=tim,
+        call_kwargs=load_kwargs,
+        t2pulsar=t2p,
+        loader_label='enterprise_reference_component_config',
+    )
     available = {str(p) for p in t2p.pars()}
 
     # Generic DR2/noisefile-aware frequency-bin support.  This means users do
@@ -363,6 +372,8 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
         'model_kind': model_cfg.get('kind', 'component_config'),
         'par': par,
         'tim': tim,
+        'libstempo_load_kwargs': dict(load_kwargs),
+        'libstempo_loader_report': enterprise_loader_report,
         'noise_json': noise_json,
         'nobs': int(len(t2p.toas())),
         'pulsar': pulsar_name,
@@ -409,6 +420,7 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
         nfreq = fb.get('red', None)
     if nfreq is None:
         nfreq = int(model_cfg.get('nfreq', 10))
+    fast_load_kwargs = libstempo_kwargs_from_config(data, default_maxobs=data.get('maxobs', None), default_dofit=True)
     target0 = FastSinglePulsarWoodburyTarget.from_files(
         par=par,
         tim=tim,
@@ -416,7 +428,8 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
         pulsar=pulsar,
         nfreq=int(nfreq),
         timing_params=requested,
-        maxobs=data.get('maxobs', None),
+        maxobs=fast_load_kwargs.get('maxobs', data.get('maxobs', None)),
+        dofit=bool(fast_load_kwargs.get('dofit', True)),
     )
     prior_source = 'fast_internal_uniforms'
     if bool(sampler_cfg.get('fast_use_enterprise_priors', True)):
@@ -452,6 +465,8 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
         'backend_scope': 'single pulsar; backend EFAC+T2EQUAD; red-noise powerlaw; nonlinear timing offsets; no ECORR/DM/chrom/GWB',
         'par': par,
         'tim': tim,
+        'libstempo_load_kwargs': dict(fast_load_kwargs),
+        'libstempo_loader_report': target0.report().get('libstempo_loader_report'),
         'noise_json': noise_json,
         'pulsar': pulsar,
         'nobs': int(target0.toa_table.nobs),

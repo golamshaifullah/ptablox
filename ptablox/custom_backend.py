@@ -685,6 +685,214 @@ def _try_call(obj: Any, method: str, *args: Any, **kwargs: Any) -> tuple[bool, A
         return False, None, f"{type(exc).__name__}: {exc}"
 
 
+def _as_vector_or_none(value: Any) -> Array | None:
+    """Return a 1D float vector for array-like residual candidates."""
+    try:
+        arr = np.asarray(value, dtype=float)
+    except Exception:
+        return None
+    if arr.ndim == 0:
+        return arr.reshape(1)
+    return arr.reshape(-1).copy()
+
+
+def _call_residuals_like(obj: Any) -> Array | None:
+    """Best-effort extraction from pulsar-like objects without assuming one API."""
+    if obj is None:
+        return None
+    for name in ("residuals", "residuals_update"):
+        try:
+            attr = getattr(obj, name)
+        except Exception:
+            continue
+        try:
+            val = attr() if callable(attr) else attr
+        except Exception:
+            continue
+        vec = _as_vector_or_none(val)
+        if vec is not None and vec.size > 1:
+            return vec
+    return None
+
+
+def _append_candidate(cands: list[dict[str, Any]], *, label: str, value: Any, order: Array | None = None) -> None:
+    vec = _as_vector_or_none(value)
+    if vec is None:
+        return
+    if order is not None and vec.size == np.asarray(order).size:
+        try:
+            vec = vec[np.asarray(order, dtype=int)]
+        except Exception:
+            pass
+    if vec.size <= 1:
+        return
+    # Avoid exact duplicate labels; keep first occurrence.
+    if any(c.get("label") == label for c in cands):
+        return
+    cands.append({"label": label, "array": vec})
+
+
+def _enterprise_residual_candidates(sc: Any, built: Any, params: dict[str, Any], fast: FastSinglePulsarWoodburyTarget, xf: Array) -> dict[str, Any]:
+    """Extract candidate enterprise residual vectors and compare to fast residuals.
+
+    Enterprise does not guarantee a stable public residual-vector accessor.  The
+    likelihood's sufficient statistics expose TNr, but to fix parity we need the
+    actual residual vector.  This routine tries the common SignalCollection
+    private attributes/methods and records all candidates instead of guessing.
+    """
+    out: dict[str, Any] = {"available": True, "candidates": []}
+    try:
+        fast_r = fast._residuals(fast._timing_z(xf))
+        fast_nd = fast._white_ndiag(xf)
+        fast_F = fast.F
+        fast_tnr = fast_F.T @ (fast_r / fast_nd)
+        fast_rnr = float(fast_r @ (fast_r / fast_nd))
+        out["fast_residual_summary"] = _summary_stats(fast_r)
+        out["fast_TNr_summary"] = _summary_stats(fast_tnr)
+        out["fast_rNr"] = fast_rnr
+        order = np.asarray(getattr(fast.engine, "_order", np.arange(fast_r.size)), dtype=int)
+    except Exception as exc:
+        out["available"] = False
+        out["error"] = f"fast residual extraction failed: {type(exc).__name__}: {exc}"
+        return out
+
+    candidates: list[dict[str, Any]] = []
+
+    # SignalCollection private/public residual arrays.
+    for attr in ("_residuals", "residuals", "_residual", "_res"):
+        try:
+            val = getattr(sc, attr)
+        except Exception:
+            continue
+        if callable(val):
+            try:
+                val = val()
+            except Exception:
+                continue
+        _append_candidate(candidates, label=f"signal_collection.{attr}", value=val)
+
+    # SignalCollection methods that may return residuals directly.
+    for method in ("get_residuals", "get_residual", "get_detresiduals", "get_det_residuals"):
+        ok, val, err = _try_call(sc, method, params)
+        if ok:
+            _append_candidate(candidates, label=f"signal_collection.{method}(params)", value=val)
+        else:
+            out.setdefault("method_errors", {})[method] = err
+
+    # Delayed deterministic signal: enterprise likelihoods commonly use
+    # residuals = self._residuals - self.get_delay(params).  Include this as a
+    # named candidate whenever both pieces are available.
+    ok_delay, delay, delay_err = _try_call(sc, "get_delay", params)
+    if ok_delay:
+        delay_vec = _as_vector_or_none(delay)
+        out["get_delay_summary"] = _summary_stats(delay_vec) if delay_vec is not None else {"available": False, "error": "not vector-like"}
+        base_vecs: list[tuple[str, Array]] = []
+        for attr in ("_residuals", "residuals", "_residual", "_res"):
+            try:
+                val = getattr(sc, attr)
+                if callable(val):
+                    val = val()
+                vec = _as_vector_or_none(val)
+                if vec is not None:
+                    base_vecs.append((attr, vec))
+            except Exception:
+                pass
+        for label, vec in base_vecs:
+            if delay_vec is not None and vec.shape == delay_vec.shape:
+                _append_candidate(candidates, label=f"signal_collection.{label}_minus_get_delay", value=vec - delay_vec)
+    else:
+        out["get_delay_error"] = delay_err
+
+    # Pulsar-like objects attached to the SignalCollection, PTA, model, target,
+    # or build wrapper.  These are usually raw post-fit libstempo residuals.
+    roots: list[tuple[str, Any]] = [("signal_collection", sc), ("built", built)]
+    for root_label, root_obj in list(roots):
+        for attr in ("_pulsar", "pulsar", "psr", "_psr"):
+            try:
+                roots.append((f"{root_label}.{attr}", getattr(root_obj, attr)))
+            except Exception:
+                pass
+    for attr in ("model", "target"):
+        try:
+            obj = getattr(built, attr)
+            roots.append((f"built.{attr}", obj))
+            for sub in ("pulsar", "psr", "_pulsar", "_psr"):
+                try:
+                    roots.append((f"built.{attr}.{sub}", getattr(obj, sub)))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    # PTA pulsar list if present.
+    try:
+        pta = getattr(built.model, "pta", None) or getattr(built.target, "pta", None)
+        for i, pobj in enumerate(getattr(pta, "_pulsars", []) or []):
+            roots.append((f"pta._pulsars[{i}]", pobj))
+    except Exception:
+        pass
+
+    seen_ids: set[int] = set()
+    for label, obj in roots:
+        if obj is None or id(obj) in seen_ids:
+            continue
+        seen_ids.add(id(obj))
+        vec = _call_residuals_like(obj)
+        if vec is not None:
+            # Some pulsar-like objects are already in enterprise order.  Also
+            # include a libstempo-order version when the length permits.
+            _append_candidate(candidates, label=f"{label}.residuals", value=vec)
+            _append_candidate(candidates, label=f"{label}.residuals[fast_order]", value=vec, order=order)
+
+    # Summarize and compare every candidate.  Include projected sufficient stats
+    # to show whether a candidate explains enterprise get_TNr.
+    records: list[dict[str, Any]] = []
+    for cand in candidates:
+        vec = np.asarray(cand["array"], dtype=float).reshape(-1)
+        rec: dict[str, Any] = {
+            "label": str(cand["label"]),
+            "summary": _summary_stats(vec),
+            "compare_fast_residual": _array_compare(vec, fast_r, name=f"{cand['label']}_vs_fast_residual"),
+        }
+        if vec.shape == fast_r.shape:
+            try:
+                tnr = fast_F.T @ (vec / fast_nd)
+                rec["TNr_using_fast_F_N_summary"] = _summary_stats(tnr)
+                rec["compare_fast_TNr"] = _array_compare(tnr, fast_tnr, name=f"{cand['label']}_TNr_vs_fast_TNr")
+                rec["rNr_using_fast_N"] = float(vec @ (vec / fast_nd))
+                rec["rNr_minus_fast_rNr"] = float(rec["rNr_using_fast_N"] - fast_rnr)
+            except Exception as exc:
+                rec["projection_error"] = f"{type(exc).__name__}: {exc}"
+        records.append(rec)
+    out["candidates"] = records
+    if records:
+        # Best match by residual RMS difference to fast.  This is not necessarily
+        # the enterprise likelihood residual, but it helps identify reference-state gaps.
+        def _score(rec: dict[str, Any]) -> float:
+            cmp = rec.get("compare_fast_residual", {})
+            return float(cmp.get("rms_absdiff", float("inf"))) if cmp.get("same_shape") else float("inf")
+        best = min(records, key=_score)
+        out["best_match_to_fast"] = {k: best.get(k) for k in ("label", "compare_fast_residual", "rNr_using_fast_N", "rNr_minus_fast_rNr") if k in best}
+    return out
+
+
+def _fast_timing_state_report(fast: FastSinglePulsarWoodburyTarget, x: Array) -> list[dict[str, Any]]:
+    z = fast._timing_z(x)
+    rows: list[dict[str, Any]] = []
+    for i, name in enumerate(fast.timing_params):
+        ref = float(getattr(fast.engine, "_ref_values", {}).get(name, float("nan")))
+        scale = float(getattr(fast.engine, "_scales", {}).get(name, float("nan")))
+        zi = float(z[i])
+        rows.append({
+            "name": name,
+            "z": zi,
+            "reference_value": ref,
+            "scale": scale,
+            "physical_value": ref + zi * scale,
+            "scale_source": str(getattr(fast.engine, "_scale_sources", {}).get(name, "unknown")),
+        })
+    return rows
+
+
 def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSinglePulsarWoodburyTarget, xf: Array) -> dict[str, Any]:
     """Best-effort introspection of enterprise internals.
 
@@ -705,7 +913,7 @@ def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSing
         out["signal_collection_type"] = type(sc).__name__
         out["signal_names"] = [str(getattr(s, "signal_name", type(s).__name__)) for s in getattr(sc, "_signals", [])]
         # Common enterprise accessors.  Save summaries and compare when shape permits.
-        for method in ["get_basis", "get_ndiag", "get_phi", "get_phiinv", "get_TNT", "get_TNr"]:
+        for method in ["get_basis", "get_ndiag", "get_phi", "get_phiinv", "get_TNT", "get_TNr", "get_rNr"]:
             ok, val, err = _try_call(sc, method, params)
             rec: dict[str, Any] = {"available": bool(ok)}
             if ok:
@@ -735,11 +943,23 @@ def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSing
                             rec["compare_fast_TNr"] = _array_compare(arr, fast_tnr, name="enterprise_TNr_vs_fast_TNr")
                         except Exception as exc:
                             rec["compare_fast_TNr_error"] = f"{type(exc).__name__}: {exc}"
+                    elif method == "get_rNr":
+                        try:
+                            nd = fast._white_ndiag(xf)
+                            rr = fast._residuals(fast._timing_z(xf))
+                            fast_rnr = np.asarray([float(rr @ (rr / nd))])
+                            rec["compare_fast_rNr"] = _array_compare(arr, fast_rnr, name="enterprise_rNr_vs_fast_rNr")
+                        except Exception as exc:
+                            rec["compare_fast_rNr_error"] = f"{type(exc).__name__}: {exc}"
                 except Exception as exc:
                     rec["compare_error"] = f"{type(exc).__name__}: {exc}"
             else:
                 rec["error"] = err
             out[method] = rec
+        try:
+            out["residual_vector_candidates"] = _enterprise_residual_candidates(sc, built, params, fast, xf)
+        except Exception as exc:
+            out["residual_vector_candidates"] = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:
         out["available"] = False
         out["error"] = f"{type(exc).__name__}: {exc}"
@@ -833,7 +1053,9 @@ def fast_backend_debug_parity_config(
         "fast_logprior": float(fast.logprior(x0f)),
         "enterprise_logprior": float(built.target.logprior(x0e)),
         "fast_timing_z": [float(v) for v in z0],
+        "fast_timing_state_report": _fast_timing_state_report(fast, x0f),
         "fast_residual_summary": _summary_stats(r0),
+        "fast_rNr": float(r0 @ (r0 / ndiag0)),
         "fast_white_ndiag_summary": _summary_stats(ndiag0),
         "fast_red_phi_summary": _summary_stats(phi0),
         "fast_fourier_design_summary": _summary_stats(fast.F),
@@ -939,6 +1161,7 @@ def fast_backend_debug_parity_config(
         "Do not use fast backend for inference unless ok=true or the only discrepancy is a proven constant offset.",
         "If first_failing_layer_guess is timing_parameter_mapping_or_residuals, inspect timing physical/scaled coordinates and residual_change rows first.",
         "Enterprise introspection uses private enterprise APIs when available; missing methods are reported, not fatal.",
+        "v0.11.6 adds residual_vector_candidates and rNr diagnostics to isolate the remaining TNr/residual mismatch.",
     ]
     if out is not None:
         write_json(out, report)

@@ -398,7 +398,7 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
     noise powerlaw Fourier GP, and scaled nonlinear timing offsets.  Enterprise
     remains the reference backend for unsupported components.
     """
-    from .custom_backend import FastSinglePulsarWoodburyTarget
+    from .custom_backend import FastSinglePulsarWoodburyTarget, calibrate_fast_target_from_built
 
     data = config.get('data', {})
     model_cfg = config.get('model', {})
@@ -443,6 +443,11 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
                 target0.pv = ref_built.pv
                 target0._idx = {name: i for i, name in enumerate(target0.pv.names)}
                 prior_source = 'enterprise_parameter_vector'
+                calibrate_fast_target_from_built(
+                    target0,
+                    ref_built,
+                    eps=float(sampler_cfg.get('enterprise_delay_eps', 1.0e-4)),
+                )
             else:
                 prior_source = 'fast_internal_uniforms_name_mismatch'
         except Exception as exc:

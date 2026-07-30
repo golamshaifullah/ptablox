@@ -291,6 +291,16 @@ class FastSinglePulsarWoodburyTarget:
         self._timing_indices = [self._idx[_timing_scalar_name(self.pulsar, i)] for i in range(len(self.timing_params))]
         self._last_timing_z: Array | None = None
         self._last_residual: Array | None = None
+        # Optional v0.11.7 enterprise timing-delay calibration.  enterprise
+        # SignalCollection likelihoods use residuals = _residuals - get_delay(params).
+        # The previous fast backend mutated libstempo timing parameters and used
+        # raw residuals; that matched raw residual candidates but not enterprise
+        # TNr.  When calibrated, use raw reference residuals minus a linearized
+        # enterprise get_delay(z) surrogate instead.
+        self._enterprise_delay_offset: Array | None = None
+        self._enterprise_delay_jacobian: Array | None = None
+        self._enterprise_delay_reference_z: Array | None = None
+        self._enterprise_delay_calibration_report: dict[str, Any] = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals"}
         self.loglike_calls = 0
         self.residual_cache_hits = 0
 
@@ -349,12 +359,93 @@ class FastSinglePulsarWoodburyTarget:
         x = np.asarray(x, dtype=float)
         return x[np.asarray(self._timing_indices, dtype=int)]
 
+    def calibrate_enterprise_delay(
+        self,
+        *,
+        signal_collection: Any,
+        pv: ParameterVector,
+        x0_enterprise: Array,
+        enterprise_names: list[str],
+        eps: float = 1.0e-4,
+    ) -> dict[str, Any]:
+        """Calibrate the enterprise timing-model delay used by SignalCollection.
+
+        enterprise SignalCollection evaluates the deterministic timing signal via
+        ``get_delay(params)`` and uses ``_residuals - delay`` in the likelihood
+        sufficient statistics.  For a fast standalone loop we approximate that
+        delay as affine in the timing coordinates near the enterprise x0:
+
+            delay(z) ~= delay0 + J_delay @ (z - z0)
+
+        This is deliberately marked as a calibration layer; it can be checked by
+        the parity command and disabled if unavailable.
+        """
+        try:
+            x0 = np.asarray(x0_enterprise, dtype=float).reshape(-1)
+            name_to_i = {str(n): i for i, n in enumerate(enterprise_names)}
+            z0 = np.asarray([x0[name_to_i[_timing_scalar_name(self.pulsar, i)]] for i in range(len(self.timing_params))], dtype=float)
+            params0 = pv.to_dict(x0)
+            delay0 = _as_vector_or_none(signal_collection.get_delay(params0))
+            if delay0 is None or delay0.size != self.toa_table.nobs:
+                raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
+            J = np.empty((delay0.size, len(self.timing_params)), dtype=float)
+            rows: list[dict[str, Any]] = []
+            for j, p in enumerate(self.timing_params):
+                pname = _timing_scalar_name(self.pulsar, j)
+                idx = name_to_i[pname]
+                # Use a small but visible dimensionless step.  timing_block delay
+                # is near-linear for F0/F1; central difference avoids relying on
+                # one-sided prior geometry.
+                step = float(eps)
+                xp = x0.copy(); xm = x0.copy()
+                xp[idx] += step; xm[idx] -= step
+                dp = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xp)))
+                dm = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xm)))
+                if dp is None or dm is None or dp.shape != delay0.shape or dm.shape != delay0.shape:
+                    raise ValueError(f"enterprise get_delay finite difference failed for {pname}")
+                col = (dp - dm) / (2.0 * step)
+                J[:, j] = col
+                rows.append({
+                    "name": p,
+                    "parameter": pname,
+                    "eps": step,
+                    "column_rms": float(np.sqrt(np.mean(col * col))),
+                    "column_max_abs": float(np.max(np.abs(col))),
+                    "column_norm": float(np.linalg.norm(col)),
+                })
+            self._enterprise_delay_offset = delay0.astype(float, copy=True)
+            self._enterprise_delay_jacobian = J.astype(float, copy=True)
+            self._enterprise_delay_reference_z = z0.astype(float, copy=True)
+            self._last_timing_z = None
+            self._last_residual = None
+            self._enterprise_delay_calibration_report = {
+                "available": True,
+                "mode": "enterprise_get_delay_affine",
+                "reference_z": [float(v) for v in z0],
+                "delay0_summary": _summary_stats(delay0),
+                "jacobian_summary": _summary_stats(J),
+                "columns": rows,
+                "eps": float(eps),
+            }
+        except Exception as exc:
+            self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
+        return dict(self._enterprise_delay_calibration_report)
+
     def _residuals(self, z: Array) -> Array:
         z = np.asarray(z, dtype=float).reshape(-1)
         if self._last_timing_z is not None and np.array_equal(z, self._last_timing_z):
             self.residual_cache_hits += 1
             return np.asarray(self._last_residual, dtype=float)
-        r = self.engine.residual_at(z)
+        # If enterprise get_delay calibration is available, mirror the enterprise
+        # residual convention: raw SignalCollection residuals minus deterministic
+        # timing-model delay.  Do not mutate libstempo inside the loop in this mode.
+        if self._enterprise_delay_offset is not None and self._enterprise_delay_jacobian is not None:
+            zref = np.zeros_like(z) if self._enterprise_delay_reference_z is None else np.asarray(self._enterprise_delay_reference_z, dtype=float).reshape(-1)
+            dz = z - zref
+            delay = self._enterprise_delay_offset + self._enterprise_delay_jacobian @ dz
+            r = self.engine.reference_residuals() - delay
+        else:
+            r = self.engine.residual_at(z)
         self._last_timing_z = z.copy()
         self._last_residual = r.copy()
         return r
@@ -405,6 +496,8 @@ class FastSinglePulsarWoodburyTarget:
             "white_noise_convention": "T2EQUAD: efac^2 * (toaerr^2 + equad^2)",
             "timing_scale_convention": "enterprise_tmparams_orig_parfile_errors_when_available",
             "timing_scale_report": list(getattr(self.engine, "_fast_enterprise_timing_scale_report", [])),
+            "enterprise_delay_calibration": dict(getattr(self, "_enterprise_delay_calibration_report", {"available": False})),
+            "residual_convention": "raw_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing",
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),
@@ -478,6 +571,39 @@ def fast_backend_synthetic_check(*, nobs: int = 256, nfreq: int = 4, seed: int =
     return report
 
 
+def _signal_collection_from_built(built: Any) -> Any:
+    pta = getattr(built.model, "pta", None) or getattr(built.target, "pta", None)
+    scs = getattr(pta, "_signalcollections", None)
+    if not scs:
+        raise AttributeError("enterprise PTA has no _signalcollections")
+    return scs[0]
+
+
+def calibrate_fast_target_from_built(fast: FastSinglePulsarWoodburyTarget, built: Any, *, eps: float = 1.0e-4) -> dict[str, Any]:
+    """Calibrate fast residuals to enterprise SignalCollection.get_delay.
+
+    This is a one-time setup step.  It does not put enterprise calls in the
+    likelihood loop; it only extracts get_delay at x0 and finite-difference
+    columns for the timing parameters.
+    """
+    try:
+        sc = _signal_collection_from_built(built)
+        return fast.calibrate_enterprise_delay(
+            signal_collection=sc,
+            pv=built.pv,
+            x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+            enterprise_names=list(built.pv.names),
+            eps=float(eps),
+        )
+    except Exception as exc:
+        fast._enterprise_delay_calibration_report = {
+            "available": False,
+            "mode": "uncalibrated_raw_libstempo_residuals",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return dict(fast._enterprise_delay_calibration_report)
+
+
 def build_fast_target_from_config(config: dict[str, Any]) -> FastSinglePulsarWoodburyTarget:
     data = config.get("data", {})
     model_cfg = config.get("model", {})
@@ -519,6 +645,7 @@ def fast_backend_parity_config(config_path: str | Path, *, n_draws: int = 0, see
     enterprise_cfg.setdefault("model", {})["kind"] = "dr2_single_pulsar"
     fast = build_fast_target_from_config(cfg)
     built = build_component_config_run(enterprise_cfg)
+    calibrate_fast_target_from_built(fast, built, eps=float(cfg.get("sampler", {}).get("enterprise_delay_eps", 1.0e-4)))
     enterprise_names = list(built.pv.names)
     fast_names = list(fast.pv.names)
     missing_in_fast = [n for n in enterprise_names if n not in set(fast_names)]
@@ -991,6 +1118,7 @@ def fast_backend_debug_parity_config(
 
     built = build_component_config_run(enterprise_cfg)
     fast = build_fast_target_from_config(cfg)
+    calibrate_fast_target_from_built(fast, built, eps=float(cfg.get("sampler", {}).get("enterprise_delay_eps", 1.0e-4)))
     enterprise_names = list(built.pv.names)
     fast_names = list(fast.pv.names)
     missing_in_fast = [n for n in enterprise_names if n not in set(fast_names)]
@@ -1161,7 +1289,7 @@ def fast_backend_debug_parity_config(
         "Do not use fast backend for inference unless ok=true or the only discrepancy is a proven constant offset.",
         "If first_failing_layer_guess is timing_parameter_mapping_or_residuals, inspect timing physical/scaled coordinates and residual_change rows first.",
         "Enterprise introspection uses private enterprise APIs when available; missing methods are reported, not fatal.",
-        "v0.11.6 adds residual_vector_candidates and rNr diagnostics to isolate the remaining TNr/residual mismatch.",
+        "v0.11.7 uses an enterprise get_delay affine calibration when available so the fast residual convention can mirror SignalCollection residuals - get_delay(params).",
     ]
     if out is not None:
         write_json(out, report)

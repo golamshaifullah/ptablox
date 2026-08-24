@@ -447,6 +447,7 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
                     target0,
                     ref_built,
                     eps=float(sampler_cfg.get('enterprise_delay_eps', 1.0e-4)),
+                    mode=str(sampler_cfg.get('enterprise_delay_mode', 'exact')),
                 )
             else:
                 prior_source = 'fast_internal_uniforms_name_mismatch'

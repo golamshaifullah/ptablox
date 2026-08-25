@@ -310,6 +310,8 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_delay_exact_pv: ParameterVector | None = None
         self._enterprise_delay_exact_x0: Array | None = None
         self._enterprise_delay_exact_name_to_i: dict[str, int] | None = None
+        self._enterprise_reference_residuals: Array | None = None
+        self._enterprise_reference_residual_source: str = "libstempo_reference_residuals"
         self._enterprise_delay_exact_calls = 0
         self.loglike_calls = 0
         self.residual_cache_hits = 0
@@ -396,6 +398,20 @@ class FastSinglePulsarWoodburyTarget:
             delay0 = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(x0)))
             if delay0 is None or delay0.size != self.toa_table.nobs:
                 raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
+            ref_resid = None
+            ref_source = "libstempo_reference_residuals"
+            try:
+                candidate = getattr(signal_collection, "_residuals")
+                if callable(candidate):
+                    candidate = candidate()
+                ref = _as_vector_or_none(candidate)
+                if ref is not None and ref.size == self.toa_table.nobs:
+                    ref_resid = ref.astype(float, copy=True)
+                    ref_source = "enterprise_signal_collection._residuals"
+            except Exception:
+                ref_resid = None
+            self._enterprise_reference_residuals = ref_resid
+            self._enterprise_reference_residual_source = ref_source
             self._enterprise_delay_exact_signal_collection = signal_collection
             self._enterprise_delay_exact_pv = pv
             self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
@@ -411,9 +427,13 @@ class FastSinglePulsarWoodburyTarget:
                 "mode": "enterprise_get_delay_exact",
                 "reference_z": [float(v) for v in z0],
                 "delay0_summary": _summary_stats(delay0),
-                "note": "get_delay is evaluated exactly at each timing vector; white/RN parameters remain custom Woodbury",
+                "reference_residual_source": ref_source,
+                "reference_residual_summary": _summary_stats(ref_resid) if ref_resid is not None else _summary_stats(self.engine.reference_residuals()),
+                "note": "get_delay is evaluated exactly at each timing vector; white/RN parameters remain custom Woodbury. v0.11.9 uses SignalCollection._residuals as the raw reference when available.",
             }
         except Exception as exc:
+            self._enterprise_reference_residuals = None
+            self._enterprise_reference_residual_source = "libstempo_reference_residuals"
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
         return dict(self._enterprise_delay_calibration_report)
 
@@ -514,7 +534,10 @@ class FastSinglePulsarWoodburyTarget:
             if delay is None or delay.size != self.toa_table.nobs:
                 raise RuntimeError("enterprise exact get_delay returned invalid residual shape")
             self._enterprise_delay_exact_calls += 1
-            r = self.engine.reference_residuals() - delay
+            base = self._enterprise_reference_residuals
+            if base is None:
+                base = self.engine.reference_residuals()
+            r = np.asarray(base, dtype=float).reshape(-1) - delay
         # If only affine enterprise get_delay calibration is available, mirror the
         # enterprise residual convention with the local surrogate.
         elif self._enterprise_delay_offset is not None and self._enterprise_delay_jacobian is not None:
@@ -576,10 +599,13 @@ class FastSinglePulsarWoodburyTarget:
             "timing_scale_report": list(getattr(self.engine, "_fast_enterprise_timing_scale_report", [])),
             "enterprise_delay_calibration": dict(getattr(self, "_enterprise_delay_calibration_report", {"available": False})),
             "residual_convention": (
-                "raw_residuals_minus_enterprise_get_delay_exact"
+                ("enterprise_signal_collection_residuals_minus_enterprise_get_delay_exact"
+                 if getattr(self, "_enterprise_reference_residuals", None) is not None
+                 else "raw_residuals_minus_enterprise_get_delay_exact")
                 if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None
                 else ("raw_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
             ),
+            "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
@@ -849,6 +875,157 @@ def _array_compare(a: Any, b: Any, *, name: str = "array") -> dict[str, Any]:
         }
     except Exception as exc:
         return {"name": name, "available": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _diag_or_vector(value: Any) -> Array | None:
+    """Return a 1D diagonal vector from enterprise vector/diagonal-matrix outputs."""
+    try:
+        arr = np.asarray(value, dtype=float)
+    except Exception:
+        return None
+    if arr.ndim == 1:
+        return arr.reshape(-1).copy()
+    if arr.ndim == 2 and arr.shape[0] == arr.shape[1]:
+        return np.diag(arr).astype(float, copy=True)
+    return None
+
+
+def _woodbury_components_from_sufficient_stats(*, ndiag: Array, phi_diag: Array, tnt: Array, tnr: Array) -> dict[str, Any]:
+    """Compute determinant and Woodbury projection terms from enterprise stats."""
+    out: dict[str, Any] = {"available": False}
+    try:
+        nd = np.asarray(ndiag, dtype=float).reshape(-1)
+        phi = np.asarray(phi_diag, dtype=float).reshape(-1)
+        TNT = np.asarray(tnt, dtype=float)
+        TNr = np.asarray(tnr, dtype=float).reshape(-1)
+        if nd.size == 0 or phi.size == 0 or TNT.shape != (phi.size, phi.size) or TNr.size != phi.size:
+            return {"available": False, "error": "incompatible sufficient-stat shapes"}
+        phiinv = 1.0 / phi
+        A = np.diag(phiinv) + TNT
+        sign, logdetA = np.linalg.slogdet(A)
+        if sign <= 0:
+            return {"available": False, "error": "Phi^-1 + TNT is not positive definite by slogdet"}
+        sol = np.linalg.solve(A, TNr)
+        out.update({
+            "available": True,
+            "nobs": int(nd.size),
+            "ncoeff": int(phi.size),
+            "logdetN": float(np.sum(np.log(nd))),
+            "logdetPhi": float(np.sum(np.log(phi))),
+            "logdetA": float(logdetA),
+            "nlog2pi": float(nd.size * np.log(2.0 * np.pi)),
+            "TNr_Ainv_TNr": float(TNr @ sol),
+            "A_condition": float(np.linalg.cond(A)),
+        })
+        return out
+    except Exception as exc:
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _loglike_from_woodbury_components(components: dict[str, Any], rnr: float) -> float | None:
+    if not components.get("available"):
+        return None
+    return float(-0.5 * (
+        float(rnr)
+        + float(components["logdetN"])
+        + float(components["logdetPhi"])
+        + float(components["logdetA"])
+        - float(components["TNr_Ainv_TNr"])
+        + float(components["nlog2pi"])
+    ))
+
+
+def _enterprise_sufficient_stat_diagnostics(
+    sc: Any,
+    params: dict[str, Any],
+    fast: FastSinglePulsarWoodburyTarget,
+    xf: Array,
+    *,
+    enterprise_loglike: float | None = None,
+) -> dict[str, Any]:
+    """Diagnose whether remaining parity error is from rNr/TNr or logdet terms."""
+    out: dict[str, Any] = {"available": False}
+    try:
+        ok_nd, nd_val, nd_err = _try_call(sc, "get_ndiag", params)
+        ok_phi, phi_val, phi_err = _try_call(sc, "get_phi", params)
+        ok_tnt, tnt_val, tnt_err = _try_call(sc, "get_TNT", params)
+        ok_tnr, tnr_val, tnr_err = _try_call(sc, "get_TNr", params)
+        if not (ok_nd and ok_phi and ok_tnt and ok_tnr):
+            out["errors"] = {"get_ndiag": nd_err, "get_phi": phi_err, "get_TNT": tnt_err, "get_TNr": tnr_err}
+            return out
+        nd = _diag_or_vector(nd_val)
+        phi = _diag_or_vector(phi_val)
+        if nd is None or phi is None:
+            out["error"] = "enterprise get_ndiag/get_phi did not reduce to diagonal vectors"
+            return out
+        tnt = np.asarray(tnt_val, dtype=float)
+        tnr = np.asarray(tnr_val, dtype=float).reshape(-1)
+        comps = _woodbury_components_from_sufficient_stats(ndiag=nd, phi_diag=phi, tnt=tnt, tnr=tnr)
+        out["available"] = bool(comps.get("available"))
+        out["woodbury_components"] = comps
+        fast_r = fast._residuals(fast._timing_z(xf))
+        fast_nd = fast._white_ndiag(xf)
+        fast_rnr = float(fast_r @ (fast_r / fast_nd))
+        out["fast_rNr_using_fast_N"] = fast_rnr
+        if comps.get("available"):
+            out["loglike_reconstructed_with_fast_rNr_enterprise_TNr"] = _loglike_from_woodbury_components(comps, fast_rnr)
+            if enterprise_loglike is not None:
+                implied = (
+                    -2.0 * float(enterprise_loglike)
+                    - float(comps["logdetN"])
+                    - float(comps["logdetPhi"])
+                    - float(comps["logdetA"])
+                    + float(comps["TNr_Ainv_TNr"])
+                    - float(comps["nlog2pi"])
+                )
+                out["enterprise_loglike"] = float(enterprise_loglike)
+                out["enterprise_implied_rNr"] = float(implied)
+                out["enterprise_implied_rNr_minus_fast_rNr"] = float(implied - fast_rnr)
+        # Compare enterprise sufficient statistics to fast-side sufficient statistics.
+        fast_noise = fast.noise_likelihood(xf)
+        fast_tnt = fast.F.T @ (fast.F / fast_nd[:, None])
+        fast_tnr = fast.F.T @ (fast_r / fast_nd)
+        out["compare_ndiag"] = _array_compare(nd, fast_nd, name="enterprise_diagN_vs_fast_diagN")
+        out["compare_phi"] = _array_compare(phi, fast._red_phi(xf), name="enterprise_phi_vs_fast_phi")
+        out["compare_TNT"] = _array_compare(tnt, fast_tnt, name="enterprise_TNT_vs_fast_TNT")
+        out["compare_TNr"] = _array_compare(tnr, fast_tnr, name="enterprise_TNr_vs_fast_TNr")
+        out["fast_logdetC"] = float(fast_noise.logdetC)
+        if comps.get("available"):
+            out["enterprise_stat_logdetC"] = float(comps["logdetN"] + comps["logdetPhi"] + comps["logdetA"])
+            out["enterprise_stat_logdetC_minus_fast_logdetC"] = float(out["enterprise_stat_logdetC"] - out["fast_logdetC"])
+        # Try candidate residuals for rNr under the enterprise N.
+        ok_delay, delay_val, _delay_err = _try_call(sc, "get_delay", params)
+        delay = _as_vector_or_none(delay_val) if ok_delay else None
+        candidates: list[tuple[str, Array]] = []
+        try:
+            base = getattr(sc, "_residuals")
+            if callable(base):
+                base = base()
+            base_vec = _as_vector_or_none(base)
+            if base_vec is not None and base_vec.size == nd.size:
+                candidates.append(("signal_collection._residuals", base_vec))
+                if delay is not None and delay.size == base_vec.size:
+                    candidates.append(("signal_collection._residuals_minus_get_delay", base_vec - delay))
+                    candidates.append(("signal_collection._residuals_plus_get_delay", base_vec + delay))
+        except Exception:
+            pass
+        rows = []
+        for label, vec in candidates:
+            row = {
+                "label": label,
+                "rNr_using_enterprise_N": float(vec @ (vec / nd)),
+                "residual_summary": _summary_stats(vec),
+                "compare_fast_residual": _array_compare(vec, fast_r, name=f"{label}_vs_fast_residual"),
+                "TNr_using_enterprise_F_N_summary": _summary_stats(fast.F.T @ (vec / nd)),
+                "compare_enterprise_TNr": _array_compare(fast.F.T @ (vec / nd), tnr, name=f"{label}_TNr_vs_enterprise_TNr"),
+            }
+            if comps.get("available"):
+                row["loglike_with_candidate_rNr_enterprise_TNr"] = _loglike_from_woodbury_components(comps, row["rNr_using_enterprise_N"])
+            rows.append(row)
+        out["candidate_rNr_rows"] = rows
+        return out
+    except Exception as exc:
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _clip_delta(spec: ParameterSpec, x0_value: float, requested_delta: float) -> float:
@@ -1132,7 +1309,7 @@ def _fast_timing_state_report(fast: FastSinglePulsarWoodburyTarget, x: Array) ->
     return rows
 
 
-def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSinglePulsarWoodburyTarget, xf: Array) -> dict[str, Any]:
+def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSinglePulsarWoodburyTarget, xf: Array, *, enterprise_loglike: float | None = None) -> dict[str, Any]:
     """Best-effort introspection of enterprise internals.
 
     enterprise versions differ in private API details.  This function therefore
@@ -1199,6 +1376,16 @@ def _enterprise_introspection(built: Any, params: dict[str, Any], fast: FastSing
             out["residual_vector_candidates"] = _enterprise_residual_candidates(sc, built, params, fast, xf)
         except Exception as exc:
             out["residual_vector_candidates"] = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            out["woodbury_sufficient_stat_diagnostics"] = _enterprise_sufficient_stat_diagnostics(
+                sc,
+                params,
+                fast,
+                xf,
+                enterprise_loglike=enterprise_loglike,
+            )
+        except Exception as exc:
+            out["woodbury_sufficient_stat_diagnostics"] = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:
         out["available"] = False
         out["error"] = f"{type(exc).__name__}: {exc}"
@@ -1302,7 +1489,7 @@ def fast_backend_debug_parity_config(
         "fast_fourier_freq_summary": _summary_stats(fast.Ffreqs),
         "fast_logdetC": float(noise0.logdetC),
         "fast_quad": float(noise0.quad(r0)),
-        "enterprise_introspection": _enterprise_introspection(built, params0, fast, x0f),
+        "enterprise_introspection": _enterprise_introspection(built, params0, fast, x0f, enterprise_loglike=ll_e0),
     }
 
     # Backend mask diagnostics.

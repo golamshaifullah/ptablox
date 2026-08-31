@@ -312,6 +312,9 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_delay_exact_name_to_i: dict[str, int] | None = None
         self._enterprise_reference_residuals: Array | None = None
         self._enterprise_reference_residual_source: str = "libstempo_reference_residuals"
+        self._enterprise_use_exact_ndiag: bool = False
+        self._enterprise_exact_ndiag_calls = 0
+        self._enterprise_omit_gaussian_normalization: bool = False
         self._enterprise_delay_exact_calls = 0
         self.loglike_calls = 0
         self.residual_cache_hits = 0
@@ -416,6 +419,13 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_exact_pv = pv
             self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
             self._enterprise_delay_exact_name_to_i = name_to_i
+            self._enterprise_use_exact_ndiag = True
+            self._enterprise_exact_ndiag_calls = 0
+            # enterprise SignalCollection.get_lnlikelihood omits the additive
+            # Gaussian n*log(2pi) normalization.  Match that convention when
+            # using enterprise parity bridges; the term is constant, but it
+            # obscures parity reports and Bayes-factor comparisons to enterprise.
+            self._enterprise_omit_gaussian_normalization = True
             self._enterprise_delay_offset = None
             self._enterprise_delay_jacobian = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
@@ -434,6 +444,8 @@ class FastSinglePulsarWoodburyTarget:
         except Exception as exc:
             self._enterprise_reference_residuals = None
             self._enterprise_reference_residual_source = "libstempo_reference_residuals"
+            self._enterprise_use_exact_ndiag = False
+            self._enterprise_omit_gaussian_normalization = False
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
         return dict(self._enterprise_delay_calibration_report)
 
@@ -521,16 +533,16 @@ class FastSinglePulsarWoodburyTarget:
         # coordinates while keeping custom white/RN Woodbury algebra.
         if self._enterprise_delay_exact_signal_collection is not None:
             sc = self._enterprise_delay_exact_signal_collection
-            pv = self._enterprise_delay_exact_pv
-            xent = None if self._enterprise_delay_exact_x0 is None else self._enterprise_delay_exact_x0.copy()
-            name_to_i = self._enterprise_delay_exact_name_to_i or {}
-            if pv is None or xent is None:
-                raise RuntimeError("enterprise exact delay bridge is incomplete")
+            # get_delay is deterministic in timing parameters.  Use the helper so
+            # fast/enterprise scalar naming stays in one place.
+            x_for_params = np.zeros(len(self.pv.names), dtype=float)
+            for i, name in enumerate(self.pv.names):
+                x_for_params[i] = 0.0
             for j in range(len(self.timing_params)):
                 pname = _timing_scalar_name(self.pulsar, j)
-                if pname in name_to_i:
-                    xent[int(name_to_i[pname])] = float(z[j])
-            delay = _as_vector_or_none(sc.get_delay(pv.to_dict(xent)))
+                if pname in self._idx:
+                    x_for_params[self._idx[pname]] = float(z[j])
+            delay = _as_vector_or_none(sc.get_delay(self._enterprise_params_for_fast_x(x_for_params, timing_only=True)))
             if delay is None or delay.size != self.toa_table.nobs:
                 raise RuntimeError("enterprise exact get_delay returned invalid residual shape")
             self._enterprise_delay_exact_calls += 1
@@ -551,8 +563,44 @@ class FastSinglePulsarWoodburyTarget:
         self._last_residual = r.copy()
         return r
 
+    def _enterprise_params_for_fast_x(self, x: Array, *, timing_only: bool = False) -> dict[str, Any]:
+        """Map a fast-parameter vector into the enterprise ParameterVector dict."""
+        pv = self._enterprise_delay_exact_pv
+        xent = None if self._enterprise_delay_exact_x0 is None else self._enterprise_delay_exact_x0.copy()
+        name_to_i = self._enterprise_delay_exact_name_to_i or {}
+        if pv is None or xent is None:
+            raise RuntimeError("enterprise exact bridge is incomplete")
+        x = np.asarray(x, dtype=float).reshape(-1)
+        if timing_only:
+            for j in range(len(self.timing_params)):
+                fast_name = _timing_scalar_name(self.pulsar, j)
+                if fast_name in self._idx and fast_name in name_to_i:
+                    xent[int(name_to_i[fast_name])] = float(x[self._idx[fast_name]])
+        else:
+            for name, i_fast in self._idx.items():
+                if name in name_to_i:
+                    xent[int(name_to_i[name])] = float(x[int(i_fast)])
+        return pv.to_dict(xent)
+
+    def _enterprise_exact_ndiag(self, x: Array) -> Array | None:
+        if not self._enterprise_use_exact_ndiag or self._enterprise_delay_exact_signal_collection is None:
+            return None
+        try:
+            params = self._enterprise_params_for_fast_x(x, timing_only=False)
+            val = self._enterprise_delay_exact_signal_collection.get_ndiag(params)
+            nd = _diag_or_vector(val)
+            if nd is None or nd.size != self.toa_table.nobs:
+                raise ValueError("enterprise get_ndiag returned invalid shape")
+            self._enterprise_exact_ndiag_calls += 1
+            return nd.astype(float, copy=True)
+        except Exception:
+            return None
+
     def _white_ndiag(self, x: Array) -> Array:
         x = np.asarray(x, dtype=float)
+        exact_nd = self._enterprise_exact_ndiag(x)
+        if exact_nd is not None:
+            return exact_nd
         ndiag = np.empty_like(self.err_sec)
         for b, mask in self.backend_masks.items():
             efac_name = f"{self.pulsar}_{b}_efac"
@@ -576,7 +624,10 @@ class FastSinglePulsarWoodburyTarget:
         x = np.asarray(x, dtype=float)
         try:
             r = self._residuals(self._timing_z(x))
-            return self.noise_likelihood(x).loglike(r)
+            ll = self.noise_likelihood(x).loglike(r)
+            if self._enterprise_omit_gaussian_normalization:
+                ll += 0.5 * float(r.size) * float(np.log(2.0 * np.pi))
+            return float(ll)
         except Exception:
             return -np.inf
 
@@ -607,6 +658,9 @@ class FastSinglePulsarWoodburyTarget:
             ),
             "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
+            "enterprise_exact_ndiag_enabled": bool(getattr(self, "_enterprise_use_exact_ndiag", False)),
+            "enterprise_exact_ndiag_calls": int(getattr(self, "_enterprise_exact_ndiag_calls", 0)),
+            "gaussian_normalization_convention": "enterprise_omits_nlog2pi" if getattr(self, "_enterprise_omit_gaussian_normalization", False) else "full_gaussian_includes_nlog2pi",
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),
@@ -922,16 +976,17 @@ def _woodbury_components_from_sufficient_stats(*, ndiag: Array, phi_diag: Array,
         return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _loglike_from_woodbury_components(components: dict[str, Any], rnr: float) -> float | None:
+def _loglike_from_woodbury_components(components: dict[str, Any], rnr: float, *, include_nlog2pi: bool = False) -> float | None:
     if not components.get("available"):
         return None
+    norm = float(components["nlog2pi"]) if include_nlog2pi else 0.0
     return float(-0.5 * (
         float(rnr)
         + float(components["logdetN"])
         + float(components["logdetPhi"])
         + float(components["logdetA"])
         - float(components["TNr_Ainv_TNr"])
-        + float(components["nlog2pi"])
+        + norm
     ))
 
 
@@ -968,7 +1023,9 @@ def _enterprise_sufficient_stat_diagnostics(
         fast_rnr = float(fast_r @ (fast_r / fast_nd))
         out["fast_rNr_using_fast_N"] = fast_rnr
         if comps.get("available"):
-            out["loglike_reconstructed_with_fast_rNr_enterprise_TNr"] = _loglike_from_woodbury_components(comps, fast_rnr)
+            out["loglike_reconstructed_with_fast_rNr_enterprise_TNr"] = _loglike_from_woodbury_components(comps, fast_rnr, include_nlog2pi=False)
+            out["loglike_reconstructed_with_fast_rNr_enterprise_TNr_full_gaussian"] = _loglike_from_woodbury_components(comps, fast_rnr, include_nlog2pi=True)
+            out["enterprise_gaussian_normalization_convention"] = "omits_nlog2pi"
             if enterprise_loglike is not None:
                 implied = (
                     -2.0 * float(enterprise_loglike)
@@ -976,7 +1033,6 @@ def _enterprise_sufficient_stat_diagnostics(
                     - float(comps["logdetPhi"])
                     - float(comps["logdetA"])
                     + float(comps["TNr_Ainv_TNr"])
-                    - float(comps["nlog2pi"])
                 )
                 out["enterprise_loglike"] = float(enterprise_loglike)
                 out["enterprise_implied_rNr"] = float(implied)
@@ -1020,7 +1076,8 @@ def _enterprise_sufficient_stat_diagnostics(
                 "compare_enterprise_TNr": _array_compare(fast.F.T @ (vec / nd), tnr, name=f"{label}_TNr_vs_enterprise_TNr"),
             }
             if comps.get("available"):
-                row["loglike_with_candidate_rNr_enterprise_TNr"] = _loglike_from_woodbury_components(comps, row["rNr_using_enterprise_N"])
+                row["loglike_with_candidate_rNr_enterprise_TNr"] = _loglike_from_woodbury_components(comps, row["rNr_using_enterprise_N"], include_nlog2pi=False)
+                row["loglike_with_candidate_rNr_enterprise_TNr_full_gaussian"] = _loglike_from_woodbury_components(comps, row["rNr_using_enterprise_N"], include_nlog2pi=True)
             rows.append(row)
         out["candidate_rNr_rows"] = rows
         return out

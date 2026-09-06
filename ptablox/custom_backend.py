@@ -289,6 +289,19 @@ class FastSinglePulsarWoodburyTarget:
         self._toa_order_source = "libstempo_order_applied_to_unsorted_tim_rows"
         self._idx = {name: i for i, name in enumerate(pv.names)}
         self._timing_indices = [self._idx[_timing_scalar_name(self.pulsar, i)] for i in range(len(self.timing_params))]
+        timing_index_set = set(int(i) for i in self._timing_indices)
+        self._white_indices = [
+            i for name, i in self._idx.items()
+            if ("_efac" in name or "equad" in name.lower() or "ecorr" in name.lower())
+        ]
+        self._red_indices = [
+            i for name, i in self._idx.items()
+            if ("red_noise" in name or "_rn_" in name)
+        ]
+        self._noise_indices = sorted(set(int(i) for i in (self._white_indices + self._red_indices)))
+        self._non_timing_indices = [i for i in range(len(self.pv.names)) if i not in timing_index_set]
+        if not self._noise_indices:
+            self._noise_indices = list(self._non_timing_indices)
         self._last_timing_z: Array | None = None
         self._last_residual: Array | None = None
         # Optional v0.11.7 enterprise timing-delay calibration.  enterprise
@@ -314,6 +327,12 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_reference_residual_source: str = "libstempo_reference_residuals"
         self._enterprise_use_exact_ndiag: bool = False
         self._enterprise_exact_ndiag_calls = 0
+        self._enterprise_exact_ndiag_cache_hits = 0
+        self._last_white_key: Array | None = None
+        self._last_ndiag: Array | None = None
+        self._last_noise_key: Array | None = None
+        self._last_noise_likelihood: WoodburyGPLikelihood | None = None
+        self.noise_likelihood_cache_hits = 0
         self._enterprise_omit_gaussian_normalization: bool = False
         self._enterprise_delay_exact_calls = 0
         self.loglike_calls = 0
@@ -421,6 +440,11 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_exact_name_to_i = name_to_i
             self._enterprise_use_exact_ndiag = True
             self._enterprise_exact_ndiag_calls = 0
+            self._enterprise_exact_ndiag_cache_hits = 0
+            self._last_white_key = None
+            self._last_ndiag = None
+            self._last_noise_key = None
+            self._last_noise_likelihood = None
             # enterprise SignalCollection.get_lnlikelihood omits the additive
             # Gaussian n*log(2pi) normalization.  Match that convention when
             # using enterprise parity bridges; the term is constant, but it
@@ -582,7 +606,17 @@ class FastSinglePulsarWoodburyTarget:
                     xent[int(name_to_i[name])] = float(x[int(i_fast)])
         return pv.to_dict(xent)
 
-    def _enterprise_exact_ndiag(self, x: Array) -> Array | None:
+    def _white_cache_key(self, x: Array) -> Array:
+        x = np.asarray(x, dtype=float).reshape(-1)
+        idx = np.asarray(self._white_indices if self._white_indices else self._non_timing_indices, dtype=int)
+        return x[idx]
+
+    def _noise_cache_key(self, x: Array) -> Array:
+        x = np.asarray(x, dtype=float).reshape(-1)
+        idx = np.asarray(self._noise_indices if self._noise_indices else self._non_timing_indices, dtype=int)
+        return x[idx]
+
+    def _enterprise_exact_ndiag_uncached(self, x: Array) -> Array | None:
         if not self._enterprise_use_exact_ndiag or self._enterprise_delay_exact_signal_collection is None:
             return None
         try:
@@ -598,8 +632,15 @@ class FastSinglePulsarWoodburyTarget:
 
     def _white_ndiag(self, x: Array) -> Array:
         x = np.asarray(x, dtype=float)
-        exact_nd = self._enterprise_exact_ndiag(x)
+        key = self._white_cache_key(x)
+        if self._last_white_key is not None and np.array_equal(key, self._last_white_key):
+            if self._enterprise_use_exact_ndiag:
+                self._enterprise_exact_ndiag_cache_hits += 1
+            return np.asarray(self._last_ndiag, dtype=float)
+        exact_nd = self._enterprise_exact_ndiag_uncached(x)
         if exact_nd is not None:
+            self._last_white_key = key.copy()
+            self._last_ndiag = exact_nd.copy()
             return exact_nd
         ndiag = np.empty_like(self.err_sec)
         for b, mask in self.backend_masks.items():
@@ -609,6 +650,8 @@ class FastSinglePulsarWoodburyTarget:
             logeq = float(x[self._idx[equad_name]]) if equad_name in self._idx else -30.0
             equad = 10.0 ** logeq
             ndiag[mask] = (efac ** 2) * (self.err_sec[mask] ** 2 + equad ** 2)
+        self._last_white_key = key.copy()
+        self._last_ndiag = ndiag.copy()
         return ndiag
 
     def _red_phi(self, x: Array) -> Array:
@@ -617,7 +660,15 @@ class FastSinglePulsarWoodburyTarget:
         return enterprise_powerlaw_phi(self.Ffreqs, log10_A=logA, gamma=gamma, components=2)
 
     def noise_likelihood(self, x: Array) -> WoodburyGPLikelihood:
-        return WoodburyGPLikelihood(ndiag=self._white_ndiag(x), F=self.F, phi_diag=self._red_phi(x))
+        x = np.asarray(x, dtype=float)
+        key = self._noise_cache_key(x)
+        if self._last_noise_key is not None and np.array_equal(key, self._last_noise_key):
+            self.noise_likelihood_cache_hits += 1
+            return self._last_noise_likelihood
+        like = WoodburyGPLikelihood(ndiag=self._white_ndiag(x), F=self.F, phi_diag=self._red_phi(x))
+        self._last_noise_key = key.copy()
+        self._last_noise_likelihood = like
+        return like
 
     def loglike(self, x: Array) -> float:
         self.loglike_calls += 1
@@ -660,6 +711,10 @@ class FastSinglePulsarWoodburyTarget:
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
             "enterprise_exact_ndiag_enabled": bool(getattr(self, "_enterprise_use_exact_ndiag", False)),
             "enterprise_exact_ndiag_calls": int(getattr(self, "_enterprise_exact_ndiag_calls", 0)),
+            "enterprise_exact_ndiag_cache_hits": int(getattr(self, "_enterprise_exact_ndiag_cache_hits", 0)),
+            "noise_likelihood_cache_hits": int(getattr(self, "noise_likelihood_cache_hits", 0)),
+            "noise_cache_indices": [int(i) for i in getattr(self, "_noise_indices", [])],
+            "white_cache_indices": [int(i) for i in getattr(self, "_white_indices", [])],
             "gaussian_normalization_convention": "enterprise_omits_nlog2pi" if getattr(self, "_enterprise_omit_gaussian_normalization", False) else "full_gaussian_includes_nlog2pi",
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),

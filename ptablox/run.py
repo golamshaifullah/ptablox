@@ -448,6 +448,9 @@ def build_fast_single_pulsar_woodbury_run(config: dict[str, Any]) -> BuiltRun:
                     ref_built,
                     eps=float(sampler_cfg.get('enterprise_delay_eps', 1.0e-4)),
                     mode=str(sampler_cfg.get('enterprise_delay_mode', 'exact')),
+                    ndiag_mode=str(sampler_cfg.get('enterprise_ndiag_mode', 'calibrated_local')),
+                    ndiag_guard_draws=int(sampler_cfg.get('enterprise_ndiag_guard_draws', 4)),
+                    ndiag_guard_tol=float(sampler_cfg.get('enterprise_ndiag_guard_tol', 1.0e-8)),
                 )
             else:
                 prior_source = 'fast_internal_uniforms_name_mismatch'

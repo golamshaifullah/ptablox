@@ -326,8 +326,14 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_reference_residuals: Array | None = None
         self._enterprise_reference_residual_source: str = "libstempo_reference_residuals"
         self._enterprise_use_exact_ndiag: bool = False
+        self._enterprise_ndiag_mode: str = "local_formula"
+        self._enterprise_calibrated_toaerr2: Array | None = None
+        self._enterprise_ndiag_calibration_report: dict[str, Any] = {"available": False, "mode": "local_formula"}
+        self._enterprise_ndiag_guard_report: dict[str, Any] = {"available": False}
         self._enterprise_exact_ndiag_calls = 0
         self._enterprise_exact_ndiag_cache_hits = 0
+        self._enterprise_local_ndiag_calls = 0
+        self._enterprise_ndiag_guard_failures = 0
         self._last_white_key: Array | None = None
         self._last_ndiag: Array | None = None
         self._last_noise_key: Array | None = None
@@ -400,6 +406,9 @@ class FastSinglePulsarWoodburyTarget:
         pv: ParameterVector,
         x0_enterprise: Array,
         enterprise_names: list[str],
+        ndiag_mode: str = "calibrated_local",
+        ndiag_guard_draws: int = 4,
+        ndiag_guard_tol: float = 1.0e-8,
     ) -> dict[str, Any]:
         """Use enterprise SignalCollection.get_delay exactly for timing delays.
 
@@ -439,12 +448,17 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
             self._enterprise_delay_exact_name_to_i = name_to_i
             self._enterprise_use_exact_ndiag = True
+            self._enterprise_ndiag_mode = "exact"
+            self._enterprise_calibrated_toaerr2 = None
             self._enterprise_exact_ndiag_calls = 0
             self._enterprise_exact_ndiag_cache_hits = 0
+            self._enterprise_local_ndiag_calls = 0
+            self._enterprise_ndiag_guard_failures = 0
             self._last_white_key = None
             self._last_ndiag = None
             self._last_noise_key = None
             self._last_noise_likelihood = None
+            x0_fast = np.asarray([x0[name_to_i[n]] if n in name_to_i else self.pv.x0[i] for i, n in enumerate(self.pv.names)], dtype=float)
             # enterprise SignalCollection.get_lnlikelihood omits the additive
             # Gaussian n*log(2pi) normalization.  Match that convention when
             # using enterprise parity bridges; the term is constant, but it
@@ -465,6 +479,13 @@ class FastSinglePulsarWoodburyTarget:
                 "reference_residual_summary": _summary_stats(ref_resid) if ref_resid is not None else _summary_stats(self.engine.reference_residuals()),
                 "note": "get_delay is evaluated exactly at each timing vector; white/RN parameters remain custom Woodbury. v0.11.9 uses SignalCollection._residuals as the raw reference when available.",
             }
+            ndiag_report = self.configure_enterprise_ndiag_mode(
+                mode=ndiag_mode,
+                x0_fast=x0_fast,
+                guard_draws=int(ndiag_guard_draws),
+                guard_tol=float(ndiag_guard_tol),
+            )
+            self._enterprise_delay_calibration_report["ndiag_calibration"] = ndiag_report
         except Exception as exc:
             self._enterprise_reference_residuals = None
             self._enterprise_reference_residual_source = "libstempo_reference_residuals"
@@ -472,6 +493,207 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_omit_gaussian_normalization = False
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
         return dict(self._enterprise_delay_calibration_report)
+
+
+    def _local_formula_ndiag(self, x: Array, *, calibrated: bool = True) -> Array:
+        """Evaluate the local EFAC/T2EQUAD white-noise diagonal.
+
+        When ``calibrated`` is true and a calibrated per-TOA error variance is
+        available, use that variance instead of the parsed TIM error column.
+        The calibration is derived once from enterprise ``get_ndiag`` at x0 and
+        preserves enterprise's TOA-ordering and any hidden TIM/libstempo error
+        conventions while keeping subsequent white updates local.
+        """
+        x = np.asarray(x, dtype=float)
+        base_err2 = None
+        if calibrated and self._enterprise_calibrated_toaerr2 is not None:
+            base_err2 = np.asarray(self._enterprise_calibrated_toaerr2, dtype=float)
+        if base_err2 is None:
+            base_err2 = self.err_sec ** 2
+        ndiag = np.empty_like(self.err_sec)
+        for b, mask in self.backend_masks.items():
+            efac_name = f"{self.pulsar}_{b}_efac"
+            equad_name = f"{self.pulsar}_{b}_log10_t2equad"
+            efac = float(x[self._idx[efac_name]]) if efac_name in self._idx else 1.0
+            logeq = float(x[self._idx[equad_name]]) if equad_name in self._idx else -30.0
+            equad = 10.0 ** logeq
+            ndiag[mask] = (efac ** 2) * (base_err2[mask] + equad ** 2)
+        return ndiag
+
+    def configure_enterprise_ndiag_mode(
+        self,
+        *,
+        mode: str = "calibrated_local",
+        x0_fast: Array | None = None,
+        guard_draws: int = 4,
+        guard_tol: float = 1.0e-8,
+    ) -> dict[str, Any]:
+        """Select the white-noise diagonal strategy for enterprise parity mode.
+
+        Modes:
+        - ``exact``: call enterprise ``get_ndiag(params)`` for every new white
+          parameter vector. This is the v0.12.0 parity path and is slow.
+        - ``calibrated_local``: call enterprise once at x0, infer the per-TOA
+          error variance under the validated EFAC/T2EQUAD convention, then keep
+          white updates local. Optional guard draws compare local vs enterprise
+          for perturbed white vectors and fall back to exact on failure.
+        - ``local``: use the parsed TIM error column directly. This is fastest
+          but not guaranteed to match enterprise on real DR2 inputs.
+        """
+        mode0 = str(mode or "calibrated_local").lower().replace("-", "_")
+        if mode0 in {"enterprise", "enterprise_exact", "get_ndiag_exact"}:
+            mode0 = "exact"
+        if mode0 in {"calibrated", "calibrated_local", "local_calibrated", "guarded_local"}:
+            mode0 = "calibrated_local"
+        if mode0 in {"local_formula", "formula", "tim", "parsed_tim"}:
+            mode0 = "local"
+        self._enterprise_ndiag_calibration_report = {"available": False, "mode_requested": mode0}
+        self._enterprise_ndiag_guard_report = {"available": False}
+        self._enterprise_calibrated_toaerr2 = None
+        self._last_white_key = None
+        self._last_ndiag = None
+        self._last_noise_key = None
+        self._last_noise_likelihood = None
+        x0 = np.asarray(self.pv.x0 if x0_fast is None else x0_fast, dtype=float).reshape(-1)
+        if mode0 == "exact":
+            self._enterprise_use_exact_ndiag = True
+            self._enterprise_ndiag_mode = "exact"
+            self._enterprise_ndiag_calibration_report = {
+                "available": True,
+                "mode": "exact",
+                "note": "enterprise get_ndiag(params) is called for each new white-noise vector",
+            }
+            return dict(self._enterprise_ndiag_calibration_report)
+        if mode0 == "local":
+            self._enterprise_use_exact_ndiag = False
+            self._enterprise_ndiag_mode = "local"
+            local0 = self._local_formula_ndiag(x0, calibrated=False)
+            self._enterprise_ndiag_calibration_report = {
+                "available": True,
+                "mode": "local",
+                "local_x0_summary": _summary_stats(local0),
+                "note": "uses parsed TIM errors directly; no enterprise get_ndiag calls in loglike",
+            }
+            return dict(self._enterprise_ndiag_calibration_report)
+        # Default: derive the effective per-TOA error variance from enterprise at x0.
+        if self._enterprise_delay_exact_signal_collection is None:
+            self._enterprise_use_exact_ndiag = False
+            self._enterprise_ndiag_mode = "local"
+            self._enterprise_ndiag_calibration_report = {
+                "available": False,
+                "mode": "local",
+                "error": "enterprise SignalCollection unavailable; falling back to parsed TIM errors",
+            }
+            return dict(self._enterprise_ndiag_calibration_report)
+        self._enterprise_use_exact_ndiag = True
+        exact0 = self._enterprise_exact_ndiag_uncached(x0)
+        if exact0 is None:
+            self._enterprise_use_exact_ndiag = False
+            self._enterprise_ndiag_mode = "local"
+            self._enterprise_ndiag_calibration_report = {
+                "available": False,
+                "mode": "local",
+                "error": "enterprise get_ndiag(x0) unavailable; falling back to parsed TIM errors",
+            }
+            return dict(self._enterprise_ndiag_calibration_report)
+        err2 = np.empty_like(self.err_sec)
+        rows: list[dict[str, Any]] = []
+        ok = True
+        for b, mask in self.backend_masks.items():
+            efac_name = f"{self.pulsar}_{b}_efac"
+            equad_name = f"{self.pulsar}_{b}_log10_t2equad"
+            if efac_name not in self._idx or equad_name not in self._idx:
+                ok = False
+                rows.append({"backend": b, "ok": False, "error": "missing efac/equad parameter"})
+                continue
+            efac = float(x0[self._idx[efac_name]])
+            logeq = float(x0[self._idx[equad_name]])
+            equad2 = float((10.0 ** logeq) ** 2)
+            denom = efac ** 2
+            derived = np.asarray(exact0[mask] / denom - equad2, dtype=float)
+            good = bool(np.all(np.isfinite(derived)) and np.all(derived > 0.0))
+            if not good:
+                ok = False
+            err2[mask] = np.maximum(derived, 0.0)
+            parsed = self.err_sec[mask] ** 2
+            rows.append({
+                "backend": b,
+                "ok": good,
+                "n_toas": int(np.sum(mask)),
+                "efac_x0": efac,
+                "log10_t2equad_x0": logeq,
+                "derived_toaerr2_summary": _summary_stats(derived),
+                "parsed_toaerr2_summary": _summary_stats(parsed),
+                "derived_minus_parsed_rms": float(np.sqrt(np.mean((derived - parsed) ** 2))) if derived.size else 0.0,
+                "derived_minus_parsed_max_abs": float(np.max(np.abs(derived - parsed))) if derived.size else 0.0,
+            })
+        if not ok:
+            self._enterprise_use_exact_ndiag = True
+            self._enterprise_ndiag_mode = "exact"
+            self._enterprise_ndiag_calibration_report = {
+                "available": False,
+                "mode": "exact",
+                "error": "calibrated local ndiag produced invalid per-TOA variances; falling back to exact enterprise get_ndiag",
+                "backend_rows": rows,
+            }
+            return dict(self._enterprise_ndiag_calibration_report)
+        self._enterprise_calibrated_toaerr2 = err2.astype(float, copy=True)
+        local0 = self._local_formula_ndiag(x0, calibrated=True)
+        cmp0 = _array_compare(exact0, local0, name="enterprise_get_ndiag_x0_vs_calibrated_local")
+        guard_rows: list[dict[str, Any]] = []
+        guard_ok = True
+        rng = np.random.default_rng(12022)
+        for j in range(max(0, int(guard_draws))):
+            xg = x0.copy()
+            # Deterministic small white-only perturbations inside bounds.
+            for idx in self._white_indices:
+                spec = self.pv.specs[int(idx)]
+                lo, hi = float(spec.lower), float(spec.upper)
+                step = min(0.05 * (hi - lo), 0.02 + 0.02 * abs(float(xg[int(idx)])))
+                xg[int(idx)] = float(np.clip(xg[int(idx)] + rng.normal(scale=step), lo, hi))
+            exact = self._enterprise_exact_ndiag_uncached(xg)
+            local = self._local_formula_ndiag(xg, calibrated=True)
+            cmp = _array_compare(exact, local, name=f"enterprise_get_ndiag_guard_{j+1}_vs_calibrated_local") if exact is not None else {"available": False, "error": "enterprise get_ndiag unavailable"}
+            max_abs = float(cmp.get("max_absdiff", float("inf"))) if cmp.get("available") else float("inf")
+            guard_rows.append({"draw": int(j + 1), "max_absdiff": max_abs, "rms_absdiff": cmp.get("rms_absdiff"), "ok": bool(max_abs <= float(guard_tol))})
+            if not guard_rows[-1]["ok"]:
+                guard_ok = False
+        self._enterprise_ndiag_guard_report = {
+            "available": True,
+            "guard_draws": int(max(0, int(guard_draws))),
+            "guard_tol": float(guard_tol),
+            "ok": bool(guard_ok),
+            "rows": guard_rows,
+        }
+        if not guard_ok:
+            self._enterprise_ndiag_guard_failures += 1
+            self._enterprise_use_exact_ndiag = True
+            self._enterprise_ndiag_mode = "exact_guard_fallback"
+            self._enterprise_ndiag_calibration_report = {
+                "available": True,
+                "mode": "exact_guard_fallback",
+                "x0_compare": cmp0,
+                "guard": self._enterprise_ndiag_guard_report,
+                "backend_rows": rows,
+                "note": "calibrated local ndiag failed guard draws; using exact enterprise get_ndiag in loglike",
+            }
+            self._enterprise_calibrated_toaerr2 = None
+            return dict(self._enterprise_ndiag_calibration_report)
+        self._enterprise_use_exact_ndiag = False
+        self._enterprise_ndiag_mode = "calibrated_local"
+        self._enterprise_ndiag_calibration_report = {
+            "available": True,
+            "mode": "calibrated_local",
+            "x0_compare": cmp0,
+            "guard": self._enterprise_ndiag_guard_report,
+            "backend_rows": rows,
+            "note": "per-TOA effective error variances calibrated from enterprise get_ndiag(x0); no enterprise get_ndiag calls in loglike after calibration",
+        }
+        self._last_white_key = None
+        self._last_ndiag = None
+        self._last_noise_key = None
+        self._last_noise_likelihood = None
+        return dict(self._enterprise_ndiag_calibration_report)
 
 
     def calibrate_enterprise_delay(
@@ -642,14 +864,8 @@ class FastSinglePulsarWoodburyTarget:
             self._last_white_key = key.copy()
             self._last_ndiag = exact_nd.copy()
             return exact_nd
-        ndiag = np.empty_like(self.err_sec)
-        for b, mask in self.backend_masks.items():
-            efac_name = f"{self.pulsar}_{b}_efac"
-            equad_name = f"{self.pulsar}_{b}_log10_t2equad"
-            efac = float(x[self._idx[efac_name]]) if efac_name in self._idx else 1.0
-            logeq = float(x[self._idx[equad_name]]) if equad_name in self._idx else -30.0
-            equad = 10.0 ** logeq
-            ndiag[mask] = (efac ** 2) * (self.err_sec[mask] ** 2 + equad ** 2)
+        ndiag = self._local_formula_ndiag(x, calibrated=(self._enterprise_ndiag_mode == "calibrated_local"))
+        self._enterprise_local_ndiag_calls += 1
         self._last_white_key = key.copy()
         self._last_ndiag = ndiag.copy()
         return ndiag
@@ -709,9 +925,14 @@ class FastSinglePulsarWoodburyTarget:
             ),
             "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
+            "enterprise_ndiag_mode": str(getattr(self, "_enterprise_ndiag_mode", "unknown")),
+            "enterprise_ndiag_calibration": dict(getattr(self, "_enterprise_ndiag_calibration_report", {"available": False})),
+            "enterprise_ndiag_guard": dict(getattr(self, "_enterprise_ndiag_guard_report", {"available": False})),
             "enterprise_exact_ndiag_enabled": bool(getattr(self, "_enterprise_use_exact_ndiag", False)),
             "enterprise_exact_ndiag_calls": int(getattr(self, "_enterprise_exact_ndiag_calls", 0)),
             "enterprise_exact_ndiag_cache_hits": int(getattr(self, "_enterprise_exact_ndiag_cache_hits", 0)),
+            "enterprise_local_ndiag_calls": int(getattr(self, "_enterprise_local_ndiag_calls", 0)),
+            "enterprise_ndiag_guard_failures": int(getattr(self, "_enterprise_ndiag_guard_failures", 0)),
             "noise_likelihood_cache_hits": int(getattr(self, "noise_likelihood_cache_hits", 0)),
             "noise_cache_indices": [int(i) for i in getattr(self, "_noise_indices", [])],
             "white_cache_indices": [int(i) for i in getattr(self, "_white_indices", [])],
@@ -803,6 +1024,9 @@ def calibrate_fast_target_from_built(
     *,
     eps: float = 1.0e-4,
     mode: str = "exact",
+    ndiag_mode: str = "calibrated_local",
+    ndiag_guard_draws: int = 4,
+    ndiag_guard_tol: float = 1.0e-8,
 ) -> dict[str, Any]:
     """Calibrate fast residuals to enterprise SignalCollection.get_delay.
 
@@ -823,6 +1047,9 @@ def calibrate_fast_target_from_built(
                 pv=built.pv,
                 x0_enterprise=np.asarray(built.pv.x0, dtype=float),
                 enterprise_names=list(built.pv.names),
+                ndiag_mode=ndiag_mode,
+                ndiag_guard_draws=int(ndiag_guard_draws),
+                ndiag_guard_tol=float(ndiag_guard_tol),
             )
             if rep.get("available"):
                 return rep
@@ -892,7 +1119,15 @@ def fast_backend_parity_config(config_path: str | Path, *, n_draws: int = 0, see
     enterprise_cfg.setdefault("model", {})["kind"] = "dr2_single_pulsar"
     fast = build_fast_target_from_config(cfg)
     built = build_component_config_run(enterprise_cfg)
-    calibrate_fast_target_from_built(fast, built, eps=float(cfg.get("sampler", {}).get("enterprise_delay_eps", 1.0e-4)), mode=str(cfg.get("sampler", {}).get("enterprise_delay_mode", "exact")))
+    calibrate_fast_target_from_built(
+        fast,
+        built,
+        eps=float(cfg.get("sampler", {}).get("enterprise_delay_eps", 1.0e-4)),
+        mode=str(cfg.get("sampler", {}).get("enterprise_delay_mode", "exact")),
+        ndiag_mode=str(cfg.get("sampler", {}).get("enterprise_ndiag_mode", "calibrated_local")),
+        ndiag_guard_draws=int(cfg.get("sampler", {}).get("enterprise_ndiag_guard_draws", 4)),
+        ndiag_guard_tol=float(cfg.get("sampler", {}).get("enterprise_ndiag_guard_tol", 1.0e-8)),
+    )
     enterprise_names = list(built.pv.names)
     fast_names = list(fast.pv.names)
     missing_in_fast = [n for n in enterprise_names if n not in set(fast_names)]
@@ -1529,7 +1764,15 @@ def fast_backend_debug_parity_config(
 
     built = build_component_config_run(enterprise_cfg)
     fast = build_fast_target_from_config(cfg)
-    calibrate_fast_target_from_built(fast, built, eps=float(cfg.get("sampler", {}).get("enterprise_delay_eps", 1.0e-4)), mode=str(cfg.get("sampler", {}).get("enterprise_delay_mode", "exact")))
+    calibrate_fast_target_from_built(
+        fast,
+        built,
+        eps=float(cfg.get("sampler", {}).get("enterprise_delay_eps", 1.0e-4)),
+        mode=str(cfg.get("sampler", {}).get("enterprise_delay_mode", "exact")),
+        ndiag_mode=str(cfg.get("sampler", {}).get("enterprise_ndiag_mode", "calibrated_local")),
+        ndiag_guard_draws=int(cfg.get("sampler", {}).get("enterprise_ndiag_guard_draws", 4)),
+        ndiag_guard_tol=float(cfg.get("sampler", {}).get("enterprise_ndiag_guard_tol", 1.0e-8)),
+    )
     enterprise_names = list(built.pv.names)
     fast_names = list(fast.pv.names)
     missing_in_fast = [n for n in enterprise_names if n not in set(fast_names)]

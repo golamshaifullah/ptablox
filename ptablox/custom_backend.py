@@ -323,6 +323,13 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_delay_exact_pv: ParameterVector | None = None
         self._enterprise_delay_exact_x0: Array | None = None
         self._enterprise_delay_exact_name_to_i: dict[str, int] | None = None
+        # Separate setup-only bridge for white-noise calibration/guards.  This
+        # may be populated even when the timing delay itself is a local affine
+        # surrogate, so production fast mode can keep enterprise out of loglike().
+        self._enterprise_ndiag_signal_collection: Any | None = None
+        self._enterprise_ndiag_pv: ParameterVector | None = None
+        self._enterprise_ndiag_x0: Array | None = None
+        self._enterprise_ndiag_name_to_i: dict[str, int] | None = None
         self._enterprise_reference_residuals: Array | None = None
         self._enterprise_reference_residual_source: str = "libstempo_reference_residuals"
         self._enterprise_use_exact_ndiag: bool = False
@@ -447,6 +454,10 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_exact_pv = pv
             self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
             self._enterprise_delay_exact_name_to_i = name_to_i
+            self._enterprise_ndiag_signal_collection = signal_collection
+            self._enterprise_ndiag_pv = pv
+            self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
+            self._enterprise_ndiag_name_to_i = name_to_i
             self._enterprise_use_exact_ndiag = True
             self._enterprise_ndiag_mode = "exact"
             self._enterprise_calibrated_toaerr2 = None
@@ -576,13 +587,13 @@ class FastSinglePulsarWoodburyTarget:
             }
             return dict(self._enterprise_ndiag_calibration_report)
         # Default: derive the effective per-TOA error variance from enterprise at x0.
-        if self._enterprise_delay_exact_signal_collection is None:
+        if self._enterprise_ndiag_signal_collection is None:
             self._enterprise_use_exact_ndiag = False
             self._enterprise_ndiag_mode = "local"
             self._enterprise_ndiag_calibration_report = {
                 "available": False,
                 "mode": "local",
-                "error": "enterprise SignalCollection unavailable; falling back to parsed TIM errors",
+                "error": "enterprise SignalCollection unavailable for Ndiag setup; falling back to parsed TIM errors",
             }
             return dict(self._enterprise_ndiag_calibration_report)
         self._enterprise_use_exact_ndiag = True
@@ -750,6 +761,30 @@ class FastSinglePulsarWoodburyTarget:
                     "column_max_abs": float(np.max(np.abs(col))),
                     "column_norm": float(np.linalg.norm(col)),
                 })
+            ref_resid = None
+            ref_source = "libstempo_reference_residuals"
+            try:
+                candidate = getattr(signal_collection, "_residuals")
+                if callable(candidate):
+                    candidate = candidate()
+                ref = _as_vector_or_none(candidate)
+                if ref is not None and ref.size == self.toa_table.nobs:
+                    ref_resid = ref.astype(float, copy=True)
+                    ref_source = "enterprise_signal_collection._residuals"
+            except Exception:
+                ref_resid = None
+            self._enterprise_reference_residuals = ref_resid
+            self._enterprise_reference_residual_source = ref_source
+            self._enterprise_ndiag_signal_collection = signal_collection
+            self._enterprise_ndiag_pv = pv
+            self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
+            self._enterprise_ndiag_name_to_i = name_to_i
+            self._enterprise_delay_exact_signal_collection = None
+            self._enterprise_delay_exact_pv = None
+            self._enterprise_delay_exact_x0 = None
+            self._enterprise_delay_exact_name_to_i = None
+            self._enterprise_delay_exact_calls = 0
+            self._enterprise_omit_gaussian_normalization = True
             self._enterprise_delay_offset = delay0.astype(float, copy=True)
             self._enterprise_delay_jacobian = J.astype(float, copy=True)
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
@@ -761,8 +796,11 @@ class FastSinglePulsarWoodburyTarget:
                 "reference_z": [float(v) for v in z0],
                 "delay0_summary": _summary_stats(delay0),
                 "jacobian_summary": _summary_stats(J),
+                "reference_residual_source": ref_source,
+                "reference_residual_summary": _summary_stats(ref_resid) if ref_resid is not None else _summary_stats(self.engine.reference_residuals()),
                 "columns": rows,
                 "eps": float(eps),
+                "note": "production fast mode: local affine enterprise get_delay surrogate; no enterprise get_delay calls inside loglike",
             }
         except Exception as exc:
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
@@ -802,7 +840,10 @@ class FastSinglePulsarWoodburyTarget:
             zref = np.zeros_like(z) if self._enterprise_delay_reference_z is None else np.asarray(self._enterprise_delay_reference_z, dtype=float).reshape(-1)
             dz = z - zref
             delay = self._enterprise_delay_offset + self._enterprise_delay_jacobian @ dz
-            r = self.engine.reference_residuals() - delay
+            base = self._enterprise_reference_residuals
+            if base is None:
+                base = self.engine.reference_residuals()
+            r = np.asarray(base, dtype=float).reshape(-1) - delay
         else:
             r = self.engine.residual_at(z)
         self._last_timing_z = z.copy()
@@ -811,11 +852,17 @@ class FastSinglePulsarWoodburyTarget:
 
     def _enterprise_params_for_fast_x(self, x: Array, *, timing_only: bool = False) -> dict[str, Any]:
         """Map a fast-parameter vector into the enterprise ParameterVector dict."""
-        pv = self._enterprise_delay_exact_pv
-        xent = None if self._enterprise_delay_exact_x0 is None else self._enterprise_delay_exact_x0.copy()
-        name_to_i = self._enterprise_delay_exact_name_to_i or {}
+        if timing_only:
+            pv = self._enterprise_delay_exact_pv
+            xent = None if self._enterprise_delay_exact_x0 is None else self._enterprise_delay_exact_x0.copy()
+            name_to_i = self._enterprise_delay_exact_name_to_i or {}
+        else:
+            pv = self._enterprise_ndiag_pv or self._enterprise_delay_exact_pv
+            base_x0 = self._enterprise_ndiag_x0 if self._enterprise_ndiag_x0 is not None else self._enterprise_delay_exact_x0
+            xent = None if base_x0 is None else base_x0.copy()
+            name_to_i = self._enterprise_ndiag_name_to_i or self._enterprise_delay_exact_name_to_i or {}
         if pv is None or xent is None:
-            raise RuntimeError("enterprise exact bridge is incomplete")
+            raise RuntimeError("enterprise setup bridge is incomplete")
         x = np.asarray(x, dtype=float).reshape(-1)
         if timing_only:
             for j in range(len(self.timing_params)):
@@ -839,11 +886,11 @@ class FastSinglePulsarWoodburyTarget:
         return x[idx]
 
     def _enterprise_exact_ndiag_uncached(self, x: Array) -> Array | None:
-        if not self._enterprise_use_exact_ndiag or self._enterprise_delay_exact_signal_collection is None:
+        if not self._enterprise_use_exact_ndiag or self._enterprise_ndiag_signal_collection is None:
             return None
         try:
             params = self._enterprise_params_for_fast_x(x, timing_only=False)
-            val = self._enterprise_delay_exact_signal_collection.get_ndiag(params)
+            val = self._enterprise_ndiag_signal_collection.get_ndiag(params)
             nd = _diag_or_vector(val)
             if nd is None or nd.size != self.toa_table.nobs:
                 raise ValueError("enterprise get_ndiag returned invalid shape")
@@ -921,7 +968,7 @@ class FastSinglePulsarWoodburyTarget:
                  if getattr(self, "_enterprise_reference_residuals", None) is not None
                  else "raw_residuals_minus_enterprise_get_delay_exact")
                 if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None
-                else ("raw_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
+                else (("enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_affine") if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
             ),
             "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
@@ -937,6 +984,8 @@ class FastSinglePulsarWoodburyTarget:
             "noise_cache_indices": [int(i) for i in getattr(self, "_noise_indices", [])],
             "white_cache_indices": [int(i) for i in getattr(self, "_white_indices", [])],
             "gaussian_normalization_convention": "enterprise_omits_nlog2pi" if getattr(self, "_enterprise_omit_gaussian_normalization", False) else "full_gaussian_includes_nlog2pi",
+            "enterprise_calls_inside_loglike": bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)),
+            "production_fast_mode": "no_enterprise_calls_in_loglike" if not bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)) else "hybrid_enterprise_bridge",
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),
@@ -1064,9 +1113,23 @@ def calibrate_fast_target_from_built(
             enterprise_names=list(built.pv.names),
             eps=float(eps),
         )
-        if exact_error and rep.get("available"):
+        if rep.get("available"):
+            # Configure white-noise parity locally, but do not attach exact timing
+            # get_delay.  This is the actual production fast path: setup may use
+            # enterprise for calibration/guarding, loglike does not.
+            x0 = np.asarray(built.pv.x0, dtype=float)
+            name_to_i = {str(n): i for i, n in enumerate(built.pv.names)}
+            x0_fast = np.asarray([x0[name_to_i[n]] if n in name_to_i else fast.pv.x0[i] for i, n in enumerate(fast.pv.names)], dtype=float)
+            ndiag_report = fast.configure_enterprise_ndiag_mode(
+                mode=ndiag_mode,
+                x0_fast=x0_fast,
+                guard_draws=int(ndiag_guard_draws),
+                guard_tol=float(ndiag_guard_tol),
+            )
             rep = dict(rep)
-            rep["exact_mode_error"] = exact_error
+            rep["ndiag_calibration"] = ndiag_report
+            if exact_error:
+                rep["exact_mode_error"] = exact_error
             fast._enterprise_delay_calibration_report = rep
         return rep
     except Exception as exc:

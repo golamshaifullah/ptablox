@@ -312,6 +312,7 @@ class FastSinglePulsarWoodburyTarget:
         # enterprise get_delay(z) surrogate instead.
         self._enterprise_delay_offset: Array | None = None
         self._enterprise_delay_jacobian: Array | None = None
+        self._enterprise_delay_hessian: Array | None = None
         self._enterprise_delay_reference_z: Array | None = None
         self._enterprise_delay_calibration_report: dict[str, Any] = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals"}
         # Optional v0.11.8 exact enterprise deterministic timing delay bridge.
@@ -477,6 +478,7 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_omit_gaussian_normalization = True
             self._enterprise_delay_offset = None
             self._enterprise_delay_jacobian = None
+            self._enterprise_delay_hessian = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -787,6 +789,7 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_omit_gaussian_normalization = True
             self._enterprise_delay_offset = delay0.astype(float, copy=True)
             self._enterprise_delay_jacobian = J.astype(float, copy=True)
+            self._enterprise_delay_hessian = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -801,6 +804,149 @@ class FastSinglePulsarWoodburyTarget:
                 "columns": rows,
                 "eps": float(eps),
                 "note": "production fast mode: local affine enterprise get_delay surrogate; no enterprise get_delay calls inside loglike",
+            }
+        except Exception as exc:
+            self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
+        return dict(self._enterprise_delay_calibration_report)
+
+
+    def calibrate_enterprise_delay_quadratic(
+        self,
+        *,
+        signal_collection: Any,
+        pv: ParameterVector,
+        x0_enterprise: Array,
+        enterprise_names: list[str],
+        eps: float = 0.25,
+    ) -> dict[str, Any]:
+        """Calibrate a local quadratic enterprise get_delay surrogate.
+
+        The affine timing-delay surrogate is very fast but produced loglike drift
+        of order unity for real J0030 timing proposals.  For the two-dimensional
+        F0/F1 block, a quadratic Taylor surrogate is still cheap: it uses
+        setup-time enterprise get_delay calls to estimate the Jacobian and the
+        symmetric Hessian with central differences, then keeps loglike()
+        enterprise-free.
+        """
+        try:
+            x0 = np.asarray(x0_enterprise, dtype=float).reshape(-1)
+            name_to_i = {str(n): i for i, n in enumerate(enterprise_names)}
+            z0 = np.asarray([x0[name_to_i[_timing_scalar_name(self.pulsar, i)]] for i in range(len(self.timing_params))], dtype=float)
+            npar = len(self.timing_params)
+            if npar <= 0:
+                raise ValueError("no timing parameters available for quadratic delay calibration")
+            params0 = pv.to_dict(x0)
+            delay0 = _as_vector_or_none(signal_collection.get_delay(params0))
+            if delay0 is None or delay0.size != self.toa_table.nobs:
+                raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
+            step = float(eps)
+            if not np.isfinite(step) or step <= 0.0:
+                step = 0.25
+
+            # Cache single-axis +/- evaluations for gradient and diagonal Hessian.
+            plus: list[Array] = []
+            minus: list[Array] = []
+            J = np.empty((delay0.size, npar), dtype=float)
+            H = np.zeros((delay0.size, npar, npar), dtype=float)
+            rows: list[dict[str, Any]] = []
+            for j, p in enumerate(self.timing_params):
+                pname = _timing_scalar_name(self.pulsar, j)
+                idx = name_to_i[pname]
+                xp = x0.copy(); xm = x0.copy()
+                xp[idx] += step; xm[idx] -= step
+                dp = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xp)))
+                dm = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xm)))
+                if dp is None or dm is None or dp.shape != delay0.shape or dm.shape != delay0.shape:
+                    raise ValueError(f"enterprise get_delay finite difference failed for {pname}")
+                plus.append(dp); minus.append(dm)
+                col = (dp - dm) / (2.0 * step)
+                hdiag = (dp - 2.0 * delay0 + dm) / (step * step)
+                J[:, j] = col
+                H[:, j, j] = hdiag
+                rows.append({
+                    "name": p,
+                    "parameter": pname,
+                    "eps": step,
+                    "column_rms": float(np.sqrt(np.mean(col * col))),
+                    "column_max_abs": float(np.max(np.abs(col))),
+                    "column_norm": float(np.linalg.norm(col)),
+                    "hessian_diag_rms": float(np.sqrt(np.mean(hdiag * hdiag))),
+                    "hessian_diag_max_abs": float(np.max(np.abs(hdiag))),
+                })
+
+            # Mixed second derivatives.
+            mixed_rows: list[dict[str, Any]] = []
+            for j in range(npar):
+                for k in range(j + 1, npar):
+                    idx_j = name_to_i[_timing_scalar_name(self.pulsar, j)]
+                    idx_k = name_to_i[_timing_scalar_name(self.pulsar, k)]
+                    xpp = x0.copy(); xpm = x0.copy(); xmp = x0.copy(); xmm = x0.copy()
+                    xpp[idx_j] += step; xpp[idx_k] += step
+                    xpm[idx_j] += step; xpm[idx_k] -= step
+                    xmp[idx_j] -= step; xmp[idx_k] += step
+                    xmm[idx_j] -= step; xmm[idx_k] -= step
+                    dpp = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xpp)))
+                    dpm = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xpm)))
+                    dmp = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xmp)))
+                    dmm = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xmm)))
+                    if any(d is None or d.shape != delay0.shape for d in (dpp, dpm, dmp, dmm)):
+                        raise ValueError(f"enterprise get_delay mixed finite difference failed for {j},{k}")
+                    hmix = (dpp - dpm - dmp + dmm) / (4.0 * step * step)
+                    H[:, j, k] = hmix
+                    H[:, k, j] = hmix
+                    mixed_rows.append({
+                        "parameters": [_timing_scalar_name(self.pulsar, j), _timing_scalar_name(self.pulsar, k)],
+                        "eps": step,
+                        "hessian_mixed_rms": float(np.sqrt(np.mean(hmix * hmix))),
+                        "hessian_mixed_max_abs": float(np.max(np.abs(hmix))),
+                    })
+
+            # Enterprise SignalCollection raw residual vector is the correct base
+            # for residuals = _residuals - get_delay(params).
+            ref_resid = None
+            ref_source = "libstempo_reference_residuals"
+            try:
+                candidate = getattr(signal_collection, "_residuals")
+                if callable(candidate):
+                    candidate = candidate()
+                ref = _as_vector_or_none(candidate)
+                if ref is not None and ref.size == self.toa_table.nobs:
+                    ref_resid = ref.astype(float, copy=True)
+                    ref_source = "enterprise_signal_collection._residuals"
+            except Exception:
+                ref_resid = None
+            self._enterprise_reference_residuals = ref_resid
+            self._enterprise_reference_residual_source = ref_source
+            self._enterprise_ndiag_signal_collection = signal_collection
+            self._enterprise_ndiag_pv = pv
+            self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
+            self._enterprise_ndiag_name_to_i = name_to_i
+            self._enterprise_delay_exact_signal_collection = None
+            self._enterprise_delay_exact_pv = None
+            self._enterprise_delay_exact_x0 = None
+            self._enterprise_delay_exact_name_to_i = None
+            self._enterprise_delay_exact_calls = 0
+            self._enterprise_omit_gaussian_normalization = True
+            self._enterprise_delay_offset = delay0.astype(float, copy=True)
+            self._enterprise_delay_jacobian = J.astype(float, copy=True)
+            self._enterprise_delay_hessian = H.astype(float, copy=True)
+            self._enterprise_delay_reference_z = z0.astype(float, copy=True)
+            self._last_timing_z = None
+            self._last_residual = None
+            self._enterprise_delay_calibration_report = {
+                "available": True,
+                "mode": "enterprise_get_delay_quadratic",
+                "reference_z": [float(v) for v in z0],
+                "delay0_summary": _summary_stats(delay0),
+                "jacobian_summary": _summary_stats(J),
+                "hessian_summary": _summary_stats(H),
+                "reference_residual_source": ref_source,
+                "reference_residual_summary": _summary_stats(ref_resid) if ref_resid is not None else _summary_stats(self.engine.reference_residuals()),
+                "columns": rows,
+                "mixed_columns": mixed_rows,
+                "eps": step,
+                "setup_get_delay_evaluations": int(1 + 2 * npar + 4 * (npar * (npar - 1) // 2)),
+                "note": "production fast mode: local quadratic enterprise get_delay surrogate; no enterprise get_delay calls inside loglike",
             }
         except Exception as exc:
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
@@ -840,6 +986,9 @@ class FastSinglePulsarWoodburyTarget:
             zref = np.zeros_like(z) if self._enterprise_delay_reference_z is None else np.asarray(self._enterprise_delay_reference_z, dtype=float).reshape(-1)
             dz = z - zref
             delay = self._enterprise_delay_offset + self._enterprise_delay_jacobian @ dz
+            H = getattr(self, "_enterprise_delay_hessian", None)
+            if H is not None:
+                delay = delay + 0.5 * np.einsum("njk,j,k->n", np.asarray(H, dtype=float), dz, dz)
             base = self._enterprise_reference_residuals
             if base is None:
                 base = self.engine.reference_residuals()
@@ -968,7 +1117,7 @@ class FastSinglePulsarWoodburyTarget:
                  if getattr(self, "_enterprise_reference_residuals", None) is not None
                  else "raw_residuals_minus_enterprise_get_delay_exact")
                 if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None
-                else (("enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_affine") if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
+                else ((("enterprise_signal_collection_residuals_minus_enterprise_get_delay_quadratic" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_quadratic") if getattr(self, "_enterprise_delay_hessian", None) is not None else ("enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_affine")) if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
             ),
             "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
@@ -1106,13 +1255,29 @@ def calibrate_fast_target_from_built(
             exact_error = rep.get("error")
         else:
             exact_error = None
-        rep = fast.calibrate_enterprise_delay(
-            signal_collection=sc,
-            pv=built.pv,
-            x0_enterprise=np.asarray(built.pv.x0, dtype=float),
-            enterprise_names=list(built.pv.names),
-            eps=float(eps),
-        )
+        if mode in {"quadratic", "quad", "taylor2", "second_order", "local_quadratic"}:
+            # Quadratic finite differences need a visible step in dimensionless
+            # timing coordinates.  Preserve explicit large user values, but do
+            # not inherit the tiny affine default (1e-4), which is numerically
+            # fragile for second derivatives.
+            qeps = float(eps)
+            if not np.isfinite(qeps) or qeps <= 1.0e-3:
+                qeps = 0.25
+            rep = fast.calibrate_enterprise_delay_quadratic(
+                signal_collection=sc,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                eps=qeps,
+            )
+        else:
+            rep = fast.calibrate_enterprise_delay(
+                signal_collection=sc,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                eps=float(eps),
+            )
         if rep.get("available"):
             # Configure white-noise parity locally, but do not attach exact timing
             # get_delay.  This is the actual production fast path: setup may use
@@ -2006,7 +2171,7 @@ def fast_backend_debug_parity_config(
         "Do not use fast backend for inference unless ok=true or the only discrepancy is a proven constant offset.",
         "If first_failing_layer_guess is timing_parameter_mapping_or_residuals, inspect timing physical/scaled coordinates and residual_change rows first.",
         "Enterprise introspection uses private enterprise APIs when available; missing methods are reported, not fatal.",
-        "v0.11.8 defaults to an exact enterprise get_delay bridge for timing residual parity; set sampler.enterprise_delay_mode=affine to use the older surrogate.",
+        "v0.12.4 supports exact, quadratic, affine, and none enterprise delay modes. Production fast mode defaults to quadratic; exact remains the parity oracle.",
     ]
     if out is not None:
         write_json(out, report)

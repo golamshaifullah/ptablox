@@ -313,6 +313,9 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_delay_offset: Array | None = None
         self._enterprise_delay_jacobian: Array | None = None
         self._enterprise_delay_hessian: Array | None = None
+        self._enterprise_delay_poly_exponents: list[tuple[int, ...]] | None = None
+        self._enterprise_delay_poly_coefficients: Array | None = None
+        self._enterprise_delay_poly_degree: int | None = None
         self._enterprise_delay_reference_z: Array | None = None
         self._enterprise_delay_calibration_report: dict[str, Any] = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals"}
         # Optional v0.11.8 exact enterprise deterministic timing delay bridge.
@@ -479,6 +482,9 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_offset = None
             self._enterprise_delay_jacobian = None
             self._enterprise_delay_hessian = None
+            self._enterprise_delay_poly_exponents = None
+            self._enterprise_delay_poly_coefficients = None
+            self._enterprise_delay_poly_degree = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -790,6 +796,9 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_offset = delay0.astype(float, copy=True)
             self._enterprise_delay_jacobian = J.astype(float, copy=True)
             self._enterprise_delay_hessian = None
+            self._enterprise_delay_poly_exponents = None
+            self._enterprise_delay_poly_coefficients = None
+            self._enterprise_delay_poly_degree = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -809,6 +818,167 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
         return dict(self._enterprise_delay_calibration_report)
 
+
+
+    @staticmethod
+    def _poly_exponents(npar: int, degree: int) -> list[tuple[int, ...]]:
+        """Return multivariate monomial exponents up to total degree."""
+        npar = int(npar)
+        degree = int(degree)
+        out: list[tuple[int, ...]] = []
+        cur = [0] * npar
+        def rec(i: int, remaining: int) -> None:
+            if i == npar - 1:
+                cur[i] = remaining
+                out.append(tuple(cur))
+                return
+            for v in range(remaining + 1):
+                cur[i] = v
+                rec(i + 1, remaining - v)
+        for total in range(degree + 1):
+            rec(0, total)
+        return out
+
+    @staticmethod
+    def _poly_design(points: Array, exponents: list[tuple[int, ...]]) -> Array:
+        pts = np.asarray(points, dtype=float)
+        if pts.ndim == 1:
+            pts = pts.reshape(1, -1)
+        A = np.empty((pts.shape[0], len(exponents)), dtype=float)
+        for c, exp in enumerate(exponents):
+            col = np.ones(pts.shape[0], dtype=float)
+            for j, power in enumerate(exp):
+                if power:
+                    col *= pts[:, j] ** int(power)
+            A[:, c] = col
+        return A
+
+    def calibrate_enterprise_delay_polynomial(
+        self,
+        *,
+        signal_collection: Any,
+        pv: ParameterVector,
+        x0_enterprise: Array,
+        enterprise_names: list[str],
+        eps: float = 0.5,
+        degree: int = 4,
+        grid_radius: int = 2,
+    ) -> dict[str, Any]:
+        """Calibrate a local polynomial enterprise get_delay surrogate.
+
+        This is the production no-enterprise-in-loglike timing surrogate.  The
+        quadratic Taylor model reduced real J0030 fast-mode drift but was still
+        too crude.  For the 2D F0/F1 block, a dense tensor grid fit is cheap at
+        setup and provides a wider local trust region than derivatives at a
+        single point.  The likelihood loop evaluates only polynomial basis terms.
+        """
+        try:
+            x0 = np.asarray(x0_enterprise, dtype=float).reshape(-1)
+            name_to_i = {str(n): i for i, n in enumerate(enterprise_names)}
+            z0 = np.asarray([x0[name_to_i[_timing_scalar_name(self.pulsar, i)]] for i in range(len(self.timing_params))], dtype=float)
+            npar = len(self.timing_params)
+            if npar <= 0:
+                raise ValueError("no timing parameters available for polynomial delay calibration")
+            params0 = pv.to_dict(x0)
+            delay0 = _as_vector_or_none(signal_collection.get_delay(params0))
+            if delay0 is None or delay0.size != self.toa_table.nobs:
+                raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
+            step = float(eps)
+            if not np.isfinite(step) or step <= 0.0:
+                step = 0.5
+            degree = int(degree)
+            if degree < 1:
+                degree = 4
+            radius = int(grid_radius)
+            if radius < 1:
+                radius = 2
+            # Keep this intentionally conservative: for F0/F1, degree=4 and
+            # radius=3 gives 49 setup evaluations and 15 monomial coefficients.
+            if npar > 4:
+                raise ValueError("polynomial delay surrogate is only enabled for <=4 timing parameters")
+            levels = np.arange(-radius, radius + 1, dtype=float) * step
+            mesh = np.meshgrid(*([levels] * npar), indexing="ij")
+            points = np.column_stack([m.reshape(-1) for m in mesh])
+            exponents = self._poly_exponents(npar, degree)
+            A = self._poly_design(points, exponents)
+            if A.shape[0] < A.shape[1]:
+                raise ValueError(f"polynomial grid underdetermined: samples={A.shape[0]} terms={A.shape[1]}")
+            Y = np.empty((points.shape[0], delay0.size), dtype=float)
+            timing_indices = [name_to_i[_timing_scalar_name(self.pulsar, j)] for j in range(npar)]
+            zero_row = None
+            for row, dz in enumerate(points):
+                if np.allclose(dz, 0.0, rtol=0.0, atol=0.0):
+                    Y[row, :] = delay0
+                    zero_row = row
+                    continue
+                xx = x0.copy()
+                for j, idx in enumerate(timing_indices):
+                    xx[idx] = z0[j] + dz[j]
+                d = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xx)))
+                if d is None or d.shape != delay0.shape:
+                    raise ValueError(f"enterprise get_delay polynomial grid failed at row {row}")
+                Y[row, :] = d
+            coeff = np.linalg.lstsq(A, Y, rcond=None)[0]  # (n_terms, nobs)
+            fit = A @ coeff
+            residual = fit - Y
+            # Enterprise SignalCollection raw residual vector is the correct base
+            # for residuals = _residuals - get_delay(params).
+            ref_resid = None
+            ref_source = "libstempo_reference_residuals"
+            try:
+                candidate = getattr(signal_collection, "_residuals")
+                if callable(candidate):
+                    candidate = candidate()
+                ref = _as_vector_or_none(candidate)
+                if ref is not None and ref.size == self.toa_table.nobs:
+                    ref_resid = ref.astype(float, copy=True)
+                    ref_source = "enterprise_signal_collection._residuals"
+            except Exception:
+                ref_resid = None
+            self._enterprise_reference_residuals = ref_resid
+            self._enterprise_reference_residual_source = ref_source
+            self._enterprise_ndiag_signal_collection = signal_collection
+            self._enterprise_ndiag_pv = pv
+            self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
+            self._enterprise_ndiag_name_to_i = name_to_i
+            self._enterprise_delay_exact_signal_collection = None
+            self._enterprise_delay_exact_pv = None
+            self._enterprise_delay_exact_x0 = None
+            self._enterprise_delay_exact_name_to_i = None
+            self._enterprise_delay_exact_calls = 0
+            self._enterprise_omit_gaussian_normalization = True
+            self._enterprise_delay_offset = None
+            self._enterprise_delay_jacobian = None
+            self._enterprise_delay_hessian = None
+            self._enterprise_delay_poly_exponents = list(exponents)
+            self._enterprise_delay_poly_coefficients = coeff.astype(float, copy=True)
+            self._enterprise_delay_poly_degree = int(degree)
+            self._enterprise_delay_reference_z = z0.astype(float, copy=True)
+            self._last_timing_z = None
+            self._last_residual = None
+            self._enterprise_delay_calibration_report = {
+                "available": True,
+                "mode": "enterprise_get_delay_polynomial",
+                "degree": int(degree),
+                "grid_radius": int(radius),
+                "grid_step": float(step),
+                "reference_z": [float(v) for v in z0],
+                "n_terms": int(len(exponents)),
+                "n_grid_points": int(points.shape[0]),
+                "setup_get_delay_evaluations": int(points.shape[0]),
+                "grid_fit_rms": float(np.sqrt(np.mean(residual * residual))),
+                "grid_fit_max_abs": float(np.max(np.abs(residual))),
+                "grid_fit_norm": float(np.linalg.norm(residual)),
+                "delay0_summary": _summary_stats(delay0),
+                "coefficient_summary": _summary_stats(coeff),
+                "reference_residual_source": ref_source,
+                "reference_residual_summary": _summary_stats(ref_resid) if ref_resid is not None else _summary_stats(self.engine.reference_residuals()),
+                "exponents": [list(map(int, e)) for e in exponents],
+                "note": "production fast mode: local polynomial enterprise get_delay surrogate; no enterprise get_delay calls inside loglike",
+            }
+        except Exception as exc:
+            self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
+        return dict(self._enterprise_delay_calibration_report)
 
     def calibrate_enterprise_delay_quadratic(
         self,
@@ -930,6 +1100,9 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_offset = delay0.astype(float, copy=True)
             self._enterprise_delay_jacobian = J.astype(float, copy=True)
             self._enterprise_delay_hessian = H.astype(float, copy=True)
+            self._enterprise_delay_poly_exponents = None
+            self._enterprise_delay_poly_coefficients = None
+            self._enterprise_delay_poly_degree = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -961,7 +1134,16 @@ class FastSinglePulsarWoodburyTarget:
         # residual convention for enterprise SignalCollection: _residuals -
         # get_delay(params).  It avoids affine finite-difference error in timing
         # coordinates while keeping custom white/RN Woodbury algebra.
-        if self._enterprise_delay_exact_signal_collection is not None:
+        if self._enterprise_delay_poly_coefficients is not None and self._enterprise_delay_poly_exponents is not None:
+            zref = np.zeros_like(z) if self._enterprise_delay_reference_z is None else np.asarray(self._enterprise_delay_reference_z, dtype=float).reshape(-1)
+            dz = z - zref
+            A = self._poly_design(dz.reshape(1, -1), self._enterprise_delay_poly_exponents)
+            delay = (A @ np.asarray(self._enterprise_delay_poly_coefficients, dtype=float)).reshape(-1)
+            base = self._enterprise_reference_residuals
+            if base is None:
+                base = self.engine.reference_residuals()
+            r = np.asarray(base, dtype=float).reshape(-1) - delay
+        elif self._enterprise_delay_exact_signal_collection is not None:
             sc = self._enterprise_delay_exact_signal_collection
             # get_delay is deterministic in timing parameters.  Use the helper so
             # fast/enterprise scalar naming stays in one place.
@@ -1117,7 +1299,7 @@ class FastSinglePulsarWoodburyTarget:
                  if getattr(self, "_enterprise_reference_residuals", None) is not None
                  else "raw_residuals_minus_enterprise_get_delay_exact")
                 if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None
-                else ((("enterprise_signal_collection_residuals_minus_enterprise_get_delay_quadratic" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_quadratic") if getattr(self, "_enterprise_delay_hessian", None) is not None else ("enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_affine")) if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
+                else ((("enterprise_signal_collection_residuals_minus_enterprise_get_delay_polynomial" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_polynomial") if getattr(self, "_enterprise_delay_poly_coefficients", None) is not None else (("enterprise_signal_collection_residuals_minus_enterprise_get_delay_quadratic" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_quadratic") if getattr(self, "_enterprise_delay_hessian", None) is not None else ("enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_affine"))) if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
             ),
             "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
@@ -1255,7 +1437,22 @@ def calibrate_fast_target_from_built(
             exact_error = rep.get("error")
         else:
             exact_error = None
-        if mode in {"quadratic", "quad", "taylor2", "second_order", "local_quadratic"}:
+        if mode in {"polynomial", "poly", "poly4", "quartic", "local_polynomial", "cubic", "poly3"}:
+            peps = float(eps)
+            if not np.isfinite(peps) or peps <= 1.0e-3:
+                peps = 0.5
+            sampler_cfg = getattr(built, 'config', {}) if False else {}
+            degree = 3 if mode in {"cubic", "poly3"} else 4
+            rep = fast.calibrate_enterprise_delay_polynomial(
+                signal_collection=sc,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                eps=peps,
+                degree=degree,
+                grid_radius=2,
+            )
+        elif mode in {"quadratic", "quad", "taylor2", "second_order", "local_quadratic"}:
             # Quadratic finite differences need a visible step in dimensionless
             # timing coordinates.  Preserve explicit large user values, but do
             # not inherit the tiny affine default (1e-4), which is numerically

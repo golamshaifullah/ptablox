@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from collections import OrderedDict
 import json
 import math
 
@@ -316,6 +317,16 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_delay_poly_exponents: list[tuple[int, ...]] | None = None
         self._enterprise_delay_poly_coefficients: Array | None = None
         self._enterprise_delay_poly_degree: int | None = None
+        # v0.12.7: deterministic timing-basis delay.  For ordinary timing-model
+        # offsets, TEMPO2's design matrix provides the first-order deterministic
+        # residual response.  For the J0030 F0/F1 timing block this should cover
+        # almost all timing proposals while avoiding any TEMPO2 residual
+        # recomputation in loglike().
+        self._enterprise_delay_design_matrix: Array | None = None
+        self._enterprise_delay_design_sign: float | None = None
+        self._enterprise_delay_design_columns: list[int] | None = None
+        self._enterprise_delay_design_validation: dict[str, Any] = {"available": False}
+        self._enterprise_delay_design_calls = 0
         self._enterprise_delay_reference_z: Array | None = None
         self._enterprise_delay_calibration_report: dict[str, Any] = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals"}
         # Optional v0.11.8 exact enterprise deterministic timing delay bridge.
@@ -327,6 +338,20 @@ class FastSinglePulsarWoodburyTarget:
         self._enterprise_delay_exact_pv: ParameterVector | None = None
         self._enterprise_delay_exact_x0: Array | None = None
         self._enterprise_delay_exact_name_to_i: dict[str, int] | None = None
+        # v0.12.6: direct libstempo timing-delay bridge.  This computes the
+        # enterprise_extensions.timing.tm_delay expression with the live
+        # enterprise Pulsar.t2pulsar object, bypassing SignalCollection.get_delay
+        # and its parameter-dict/signal-dispatch overhead while preserving exact
+        # residual semantics when validation succeeds.
+        self._enterprise_delay_direct_t2pulsar: Any | None = None
+        self._enterprise_delay_direct_keys: list[str] | None = None
+        self._enterprise_delay_direct_orig_values: Array | None = None
+        self._enterprise_delay_direct_orig_errors: Array | None = None
+        self._enterprise_delay_direct_isort: Array | None = None
+        self._enterprise_delay_direct_new_order: str = "sorted"
+        self._enterprise_delay_direct_base: Array | None = None
+        self._enterprise_delay_direct_calls = 0
+        self._enterprise_delay_direct_validation: dict[str, Any] = {"available": False}
         # Separate setup-only bridge for white-noise calibration/guards.  This
         # may be populated even when the timing delay itself is a local affine
         # surrogate, so production fast mode can keep enterprise out of loglike().
@@ -485,6 +510,10 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_poly_exponents = None
             self._enterprise_delay_poly_coefficients = None
             self._enterprise_delay_poly_degree = None
+            self._enterprise_delay_design_matrix = None
+            self._enterprise_delay_design_sign = None
+            self._enterprise_delay_design_columns = None
+            self._enterprise_delay_design_validation = {"available": False}
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -513,6 +542,537 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
         return dict(self._enterprise_delay_calibration_report)
 
+
+    def attach_enterprise_delay_design_matrix(
+        self,
+        *,
+        signal_collection: Any,
+        enterprise_pulsar: Any,
+        pv: ParameterVector,
+        x0_enterprise: Array,
+        enterprise_names: list[str],
+        ndiag_mode: str = "calibrated_local",
+        ndiag_guard_draws: int = 4,
+        ndiag_guard_tol: float = 1.0e-8,
+        validation_eps: float = 0.25,
+        validation_tol: float = 1.0e-8,
+        allow_unvalidated: bool = False,
+    ) -> dict[str, Any]:
+        """Attach a deterministic timing-design-matrix get_delay evaluator.
+
+        For a timing parameter vector z in enterprise_extensions' dimensionless
+        tmparams coordinates, the physical TEMPO2 perturbation is
+
+            delta_lambda_j = (z_j - z0_j) * parfile_error_j.
+
+        TEMPO2/libstempo exposes the timing-model design matrix M = d residual /
+        d lambda at the reference solution.  Enterprise get_delay is residuals0
+        minus residuals(lambda), so to first order
+
+            get_delay(z) = get_delay(z0) +/- M[:, cols] @ delta_lambda.
+
+        The sign and column mapping are validated against SignalCollection.get_delay
+        at setup.  If validation passes, loglike() evaluates get_delay with one
+        dense matrix-vector multiply and makes no enterprise or libstempo calls.
+        """
+        try:
+            x0 = np.asarray(x0_enterprise, dtype=float).reshape(-1)
+            names = [str(n) for n in enterprise_names]
+            name_to_i = {n: i for i, n in enumerate(names)}
+            z0 = np.asarray([x0[name_to_i[_timing_scalar_name(self.pulsar, i)]] for i in range(len(self.timing_params))], dtype=float)
+            delay0 = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(x0)))
+            if delay0 is None or delay0.size != self.toa_table.nobs:
+                raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
+
+            M = None
+            fitpars = None
+            source = None
+            try:
+                M0 = getattr(enterprise_pulsar, "Mmat")
+                M = np.asarray(M0, dtype=float)
+                fitpars = [str(p) for p in getattr(enterprise_pulsar, "fitpars", [])]
+                source = "enterprise_pulsar.Mmat"
+            except Exception:
+                M = None
+            if M is None or M.ndim != 2 or M.shape[0] != self.toa_table.nobs:
+                t2p = getattr(enterprise_pulsar, "t2pulsar", None)
+                if t2p is None:
+                    raise ValueError("no enterprise_pulsar.Mmat and no live t2pulsar.designmatrix() available")
+                rawM = np.asarray(t2p.designmatrix(), dtype=float)
+                isort = np.argsort(np.asarray(t2p.toas(), dtype=float), kind="mergesort")
+                M = rawM[np.asarray(isort, dtype=int), :]
+                fitpars = ["Offset"] + [str(p) for p in t2p.pars()]
+                source = "t2pulsar.designmatrix_sorted"
+            if M.ndim != 2 or M.shape[0] != self.toa_table.nobs:
+                raise ValueError(f"timing design matrix has invalid shape {getattr(M, 'shape', None)}")
+
+            # Build a robust list of possible fit-parameter labels.  Enterprise
+            # Pulsar.fitpars usually has one label per Mmat column, but some
+            # minimal wrappers differ on whether the leading Offset column is
+            # explicitly included.
+            label_candidates: list[list[str]] = []
+            fp = [str(p) for p in (fitpars or [])]
+            if len(fp) == M.shape[1]:
+                label_candidates.append(fp)
+            if len(fp) + 1 == M.shape[1]:
+                label_candidates.append(["Offset"] + fp)
+            if len(fp) - 1 == M.shape[1] and fp and fp[0].lower() == "offset":
+                label_candidates.append(fp[1:])
+            try:
+                t2p = getattr(enterprise_pulsar, "t2pulsar", None)
+                if t2p is not None:
+                    alt = ["Offset"] + [str(p) for p in t2p.pars()]
+                    if len(alt) == M.shape[1]:
+                        label_candidates.append(alt)
+            except Exception:
+                pass
+            # Deduplicate while preserving order.
+            seen_labels = set()
+            label_candidates2 = []
+            for labels in label_candidates:
+                key = tuple(labels)
+                if key not in seen_labels:
+                    seen_labels.add(key)
+                    label_candidates2.append(labels)
+            label_candidates = label_candidates2
+            if not label_candidates:
+                raise ValueError("could not align timing design matrix columns with fitpars")
+
+            tmparams_orig = getattr(enterprise_pulsar, "tmparams_orig", None)
+            t2p = getattr(enterprise_pulsar, "t2pulsar", None)
+            scales = []
+            for k in self.timing_params:
+                err = None
+                if tmparams_orig is not None and str(k) in tmparams_orig:
+                    try:
+                        err = float(tmparams_orig[str(k)][1])
+                    except Exception:
+                        err = None
+                if (err is None or not np.isfinite(err) or err == 0.0) and t2p is not None:
+                    try:
+                        err = float(t2p[str(k)].err)
+                    except Exception:
+                        err = None
+                if err is None or not np.isfinite(err) or err == 0.0:
+                    raise ValueError(f"could not determine parfile error scale for timing parameter {k!r}")
+                scales.append(float(err))
+            scales = np.asarray(scales, dtype=float)
+
+            probes = [z0]
+            veps = float(validation_eps)
+            if not np.isfinite(veps) or veps <= 0.0:
+                veps = 0.25
+            for j in range(len(self.timing_params)):
+                zp = z0.copy(); zp[j] += veps
+                zm = z0.copy(); zm[j] -= veps
+                probes.extend([zp, zm])
+            if len(self.timing_params) >= 2:
+                zc = z0.copy(); zc[:2] += veps
+                probes.append(zc)
+
+            best: dict[str, Any] | None = None
+            for labels in label_candidates:
+                missing = [str(k) for k in self.timing_params if str(k) not in labels]
+                if missing:
+                    continue
+                cols = [int(labels.index(str(k))) for k in self.timing_params]
+                B = np.asarray(M[:, cols], dtype=float) * scales.reshape(1, -1)
+                for sign in (-1.0, 1.0):
+                    max_abs = 0.0
+                    rms_acc = []
+                    ok = True
+                    for z in probes:
+                        xprobe = x0.copy()
+                        for jj in range(len(self.timing_params)):
+                            pname = _timing_scalar_name(self.pulsar, jj)
+                            xprobe[name_to_i[pname]] = float(z[jj])
+                        exact = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xprobe)))
+                        if exact is None or exact.size != self.toa_table.nobs:
+                            ok = False
+                            break
+                        dz = np.asarray(z, dtype=float).reshape(-1) - z0
+                        pred = np.asarray(delay0, dtype=float).reshape(-1) + float(sign) * (B @ dz)
+                        diff = pred - np.asarray(exact, dtype=float).reshape(-1)
+                        max_abs = max(max_abs, float(np.max(np.abs(diff))))
+                        rms_acc.append(float(np.sqrt(np.mean(diff * diff))))
+                    score = max_abs if ok else float("inf")
+                    rec = {
+                        "source": source,
+                        "fitpars": list(labels),
+                        "columns": [int(c) for c in cols],
+                        "timing_params": list(self.timing_params),
+                        "tmparams_orig_errors": [float(v) for v in scales],
+                        "sign": float(sign),
+                        "max_abs_diff_get_delay": None if not np.isfinite(score) else float(score),
+                        "rms_diff_get_delay_max_probe": None if not rms_acc else float(max(rms_acc)),
+                        "n_validation_points": int(len(probes)),
+                        "ok": bool(ok),
+                        "score": float(score),
+                    }
+                    if best is None or score < float(best.get("score", float("inf"))):
+                        best = rec
+            if best is None or not np.isfinite(float(best.get("score", float("inf")))):
+                raise ValueError("timing design matrix validation failed for all column/sign candidates")
+            passed = bool(float(best["score"]) <= float(validation_tol))
+            use = bool(passed or allow_unvalidated)
+
+            labels = best["fitpars"]
+            cols = [int(c) for c in best["columns"]]
+            B = np.asarray(M[:, cols], dtype=float) * scales.reshape(1, -1)
+            self._enterprise_delay_design_matrix = B.astype(float, copy=True) if use else None
+            self._enterprise_delay_design_sign = float(best["sign"]) if use else None
+            self._enterprise_delay_design_columns = [int(c) for c in cols] if use else None
+            self._enterprise_delay_offset = np.asarray(delay0, dtype=float).reshape(-1).copy() if use else None
+            self._enterprise_delay_jacobian = None
+            self._enterprise_delay_hessian = None
+            self._enterprise_delay_poly_exponents = None
+            self._enterprise_delay_poly_coefficients = None
+            self._enterprise_delay_poly_degree = None
+            self._enterprise_delay_reference_z = z0.astype(float, copy=True)
+            self._enterprise_delay_direct_t2pulsar = None
+            self._enterprise_delay_direct_base = None
+            self._enterprise_delay_exact_signal_collection = None
+            self._enterprise_delay_exact_pv = pv
+            self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
+            self._enterprise_delay_exact_name_to_i = name_to_i
+            self._enterprise_ndiag_signal_collection = signal_collection
+            self._enterprise_ndiag_pv = pv
+            self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
+            self._enterprise_ndiag_name_to_i = name_to_i
+            self._enterprise_omit_gaussian_normalization = True
+            self._last_timing_z = None
+            self._last_residual = None
+            self._enterprise_delay_exact_calls = 0
+            self._enterprise_delay_direct_calls = 0
+            self._enterprise_delay_design_calls = 0
+
+            # Match enterprise residual convention using SignalCollection._residuals
+            # when available, as established in the v0.11.9/v0.12.0 parity work.
+            ref_resid = None
+            ref_source = "libstempo_reference_residuals"
+            try:
+                cand = getattr(signal_collection, "_residuals")
+                if callable(cand):
+                    cand = cand()
+                ref_resid = _as_vector_or_none(cand)
+                if ref_resid is not None and ref_resid.size == self.toa_table.nobs:
+                    ref_source = "enterprise_signal_collection._residuals"
+                else:
+                    ref_resid = None
+            except Exception:
+                ref_resid = None
+            if ref_resid is not None:
+                self._enterprise_reference_residuals = ref_resid.astype(float, copy=True)
+            else:
+                self._enterprise_reference_residuals = self.engine.reference_residuals()
+            self._enterprise_reference_residual_source = ref_source
+
+            x0_fast = np.asarray([x0[name_to_i[n]] if n in name_to_i else self.pv.x0[i] for i, n in enumerate(self.pv.names)], dtype=float)
+            ndiag_report = self.configure_enterprise_ndiag_mode(
+                mode=ndiag_mode,
+                x0_fast=x0_fast,
+                guard_draws=int(ndiag_guard_draws),
+                guard_tol=float(ndiag_guard_tol),
+            )
+            self._enterprise_delay_design_validation = dict(best)
+            self._enterprise_delay_design_validation["passed_validation_tol"] = bool(passed)
+            self._enterprise_delay_design_validation["used_despite_validation_failure"] = bool(use and not passed)
+            self._enterprise_delay_calibration_report = {
+                "available": bool(use),
+                "mode": "enterprise_get_delay_design_matrix",
+                "reference_z": [float(v) for v in z0],
+                "delay0_summary": _summary_stats(delay0),
+                "design_matrix_summary": _summary_stats(B),
+                "design_validation": dict(self._enterprise_delay_design_validation),
+                "validation_eps": float(veps),
+                "validation_tol": float(validation_tol),
+                "allow_unvalidated": bool(allow_unvalidated),
+                "reference_residual_source": self._enterprise_reference_residual_source,
+                "reference_residual_summary": _summary_stats(self._enterprise_reference_residuals),
+                "ndiag_calibration": ndiag_report,
+                "note": "production fast mode: deterministic timing design-matrix get_delay; no enterprise/libstempo calls inside loglike when validation passes",
+            }
+            if not use:
+                self._enterprise_delay_calibration_report["error"] = "timing design matrix validation exceeded tolerance"
+            return dict(self._enterprise_delay_calibration_report)
+        except Exception as exc:
+            self._enterprise_delay_design_matrix = None
+            self._enterprise_delay_design_sign = None
+            self._enterprise_delay_design_columns = None
+            self._enterprise_delay_design_validation = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+            self._enterprise_delay_calibration_report = {
+                "available": False,
+                "mode": "enterprise_get_delay_design_matrix",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            return dict(self._enterprise_delay_calibration_report)
+
+
+    def _direct_new_residuals_from_enterprise_t2pulsar(self, z: Array) -> Array:
+        """Return libstempo residuals for enterprise timing coordinates.
+
+        This mirrors enterprise_extensions.timing.tm_delay but returns the new
+        residual vector directly.  The coordinates z are the enterprise
+        dimensionless tmparams values, i.e. physical = orig + z * parfile_err.
+        """
+        t2p = self._enterprise_delay_direct_t2pulsar
+        keys = self._enterprise_delay_direct_keys
+        orig_values = self._enterprise_delay_direct_orig_values
+        orig_errors = self._enterprise_delay_direct_orig_errors
+        if t2p is None or keys is None or orig_values is None or orig_errors is None:
+            raise RuntimeError("direct libstempo get_delay bridge is incomplete")
+        z = np.asarray(z, dtype=float).reshape(-1)
+        if z.size != len(keys):
+            raise ValueError(f"expected {len(keys)} timing coordinates, got {z.size}")
+        vals = OrderedDict(
+            (str(k), float(v0) + float(zi) * float(ei))
+            for k, v0, ei, zi in zip(keys, orig_values, orig_errors, z)
+        )
+        reset = OrderedDict((str(k), float(v0)) for k, v0 in zip(keys, orig_values))
+        t2p.vals(vals)
+        try:
+            new_raw = np.asarray(t2p.residuals(), dtype=float).reshape(-1)
+        finally:
+            t2p.vals(reset)
+        if self._enterprise_delay_direct_new_order == "raw":
+            return new_raw.astype(float, copy=True)
+        isort = self._enterprise_delay_direct_isort
+        if isort is None:
+            isort = np.argsort(np.asarray(t2p.toas(), dtype=float), kind="mergesort")
+        return new_raw[np.asarray(isort, dtype=int)].astype(float, copy=True)
+
+    def _direct_enterprise_get_delay(self, z: Array) -> Array:
+        base = self._enterprise_delay_direct_base
+        if base is None:
+            base = self._enterprise_reference_residuals
+        if base is None:
+            raise RuntimeError("direct libstempo get_delay base residuals are unavailable")
+        new_res = self._direct_new_residuals_from_enterprise_t2pulsar(z)
+        self._enterprise_delay_direct_calls += 1
+        return np.asarray(base, dtype=float).reshape(-1) - new_res
+
+    def attach_enterprise_delay_libstempo_direct(
+        self,
+        *,
+        signal_collection: Any,
+        enterprise_pulsar: Any,
+        pv: ParameterVector,
+        x0_enterprise: Array,
+        enterprise_names: list[str],
+        ndiag_mode: str = "calibrated_local",
+        ndiag_guard_draws: int = 4,
+        ndiag_guard_tol: float = 1.0e-8,
+        validation_eps: float = 0.25,
+        validation_tol: float = 1.0e-10,
+    ) -> dict[str, Any]:
+        """Attach a faster exact timing-delay evaluator using libstempo directly.
+
+        enterprise_extensions.timing.tm_delay computes
+
+            delay = residuals_ref - residuals_at_perturbed_timing
+
+        after converting dimensionless tmparams to physical TEMPO2 parameters
+        via tmparams_orig errors.  This method performs that calculation using
+        the live enterprise Pulsar.t2pulsar, validates it against
+        SignalCollection.get_delay at setup, and then uses the direct evaluator
+        in the likelihood loop.
+        """
+        try:
+            x0 = np.asarray(x0_enterprise, dtype=float).reshape(-1)
+            names = [str(n) for n in enterprise_names]
+            name_to_i = {n: i for i, n in enumerate(names)}
+            z0 = np.asarray([x0[name_to_i[_timing_scalar_name(self.pulsar, i)]] for i in range(len(self.timing_params))], dtype=float)
+            delay0 = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(x0)))
+            if delay0 is None or delay0.size != self.toa_table.nobs:
+                raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
+
+            t2p = getattr(enterprise_pulsar, "t2pulsar", None)
+            if t2p is None:
+                raise ValueError("enterprise pulsar does not carry a live t2pulsar; keep_t2pulsar=True is required")
+            tmparams_orig = getattr(enterprise_pulsar, "tmparams_orig", None)
+            if tmparams_orig is None:
+                tmparams_orig = OrderedDict(
+                    (str(k), (float(t2p[str(k)].val), float(t2p[str(k)].err)))
+                    for k in t2p.pars()
+                )
+            keys = [str(k) for k in self.timing_params]
+            missing = [k for k in keys if k not in tmparams_orig]
+            if missing:
+                raise KeyError(f"timing parameters missing from tmparams_orig: {missing}")
+            orig = np.asarray([tmparams_orig[k] for k in keys], dtype=float)
+            orig_values = np.asarray(orig[:, 0], dtype=float)
+            orig_errors = np.asarray(orig[:, 1], dtype=float)
+            if np.any(~np.isfinite(orig_values)) or np.any(~np.isfinite(orig_errors)) or np.any(orig_errors == 0.0):
+                raise ValueError("tmparams_orig has non-finite or zero timing parameter errors")
+            isort = np.argsort(np.asarray(t2p.toas(), dtype=float), kind="mergesort")
+
+            # Candidate reference residual vectors.  Different enterprise versions
+            # expose sorted/raw residuals differently; choose by direct validation
+            # against SignalCollection.get_delay rather than assuming one layout.
+            candidates: list[tuple[str, Array, str]] = []
+            try:
+                cand = getattr(signal_collection, "_residuals")
+                if callable(cand):
+                    cand = cand()
+                vec = _as_vector_or_none(cand)
+                if vec is not None and vec.size == self.toa_table.nobs:
+                    candidates.append(("enterprise_signal_collection._residuals", vec.astype(float, copy=True), "sorted"))
+            except Exception:
+                pass
+            try:
+                vec = _as_vector_or_none(getattr(enterprise_pulsar, "residuals"))
+                if vec is not None and vec.size == self.toa_table.nobs:
+                    candidates.append(("enterprise_pulsar.residuals", vec.astype(float, copy=True), "sorted"))
+            except Exception:
+                pass
+            try:
+                raw = _as_vector_or_none(getattr(enterprise_pulsar, "_residuals"))
+                if raw is not None and raw.size == self.toa_table.nobs:
+                    candidates.append(("enterprise_pulsar._residuals_sorted", raw[np.asarray(isort, dtype=int)].astype(float, copy=True), "sorted"))
+                    candidates.append(("enterprise_pulsar._residuals_raw", raw.astype(float, copy=True), "raw"))
+            except Exception:
+                pass
+            try:
+                raw = np.asarray(t2p.residuals(), dtype=float).reshape(-1)
+                if raw.size == self.toa_table.nobs:
+                    candidates.append(("enterprise_t2pulsar.residuals_sorted", raw[np.asarray(isort, dtype=int)].astype(float, copy=True), "sorted"))
+                    candidates.append(("enterprise_t2pulsar.residuals_raw", raw.astype(float, copy=True), "raw"))
+            except Exception:
+                pass
+            # Deduplicate candidates by source/order only loosely; cheap enough.
+            if not candidates:
+                raise ValueError("no candidate reference residual vectors available for direct delay")
+
+            probes = [z0]
+            veps = float(validation_eps)
+            if not np.isfinite(veps) or veps <= 0.0:
+                veps = 0.25
+            for j in range(len(keys)):
+                zp = z0.copy(); zp[j] += veps
+                zm = z0.copy(); zm[j] -= veps
+                probes.extend([zp, zm])
+            if len(keys) >= 2:
+                zc = z0.copy(); zc[:2] += veps
+                probes.append(zc)
+
+            # Temporarily install direct state so helper can be reused while
+            # trying base/order candidates.
+            self._enterprise_delay_direct_t2pulsar = t2p
+            self._enterprise_delay_direct_keys = keys
+            self._enterprise_delay_direct_orig_values = orig_values.astype(float, copy=True)
+            self._enterprise_delay_direct_orig_errors = orig_errors.astype(float, copy=True)
+            self._enterprise_delay_direct_isort = np.asarray(isort, dtype=int)
+
+            best: dict[str, Any] | None = None
+            for source, base, order in candidates:
+                self._enterprise_delay_direct_base = base.astype(float, copy=True)
+                self._enterprise_delay_direct_new_order = str(order)
+                max_abs = 0.0
+                rms_acc = []
+                ok = True
+                for z in probes:
+                    xprobe = x0.copy()
+                    for jj in range(len(keys)):
+                        pname = _timing_scalar_name(self.pulsar, jj)
+                        xprobe[name_to_i[pname]] = float(z[jj])
+                    exact = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xprobe)))
+                    if exact is None or exact.size != self.toa_table.nobs:
+                        ok = False
+                        break
+                    direct = self._direct_enterprise_get_delay(z)
+                    diff = np.asarray(direct, dtype=float).reshape(-1) - np.asarray(exact, dtype=float).reshape(-1)
+                    max_abs = max(max_abs, float(np.max(np.abs(diff))))
+                    rms_acc.append(float(np.sqrt(np.mean(diff * diff))))
+                score = max_abs if ok else float("inf")
+                record = {
+                    "source": source,
+                    "new_residual_order": order,
+                    "max_abs_diff_get_delay": None if not np.isfinite(score) else float(score),
+                    "rms_diff_get_delay_max_probe": None if not rms_acc else float(max(rms_acc)),
+                    "n_validation_points": int(len(probes)),
+                    "ok": bool(ok),
+                }
+                if best is None or (np.isfinite(score) and score < float(best.get("score", float("inf")))):
+                    record["score"] = score
+                    best = record
+            self._enterprise_delay_direct_calls = 0
+            if best is None or not np.isfinite(float(best.get("score", float("inf")))):
+                raise ValueError("direct libstempo get_delay validation failed for all candidates")
+            # Reinstall winning candidate.
+            for source, base, order in candidates:
+                if source == best["source"] and order == best["new_residual_order"]:
+                    self._enterprise_delay_direct_base = base.astype(float, copy=True)
+                    self._enterprise_delay_direct_new_order = str(order)
+                    break
+            self._enterprise_reference_residuals = np.asarray(self._enterprise_delay_direct_base, dtype=float).reshape(-1).copy()
+            self._enterprise_reference_residual_source = "direct_libstempo_base:" + str(best["source"])
+            self._enterprise_delay_direct_validation = dict(best)
+            passed = float(best["score"]) <= float(validation_tol)
+
+            # Configure enterprise parameter maps for ndiag only; do not attach
+            # SignalCollection.get_delay in the hot path.
+            self._enterprise_delay_exact_signal_collection = None
+            self._enterprise_delay_exact_pv = pv
+            self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
+            self._enterprise_delay_exact_name_to_i = name_to_i
+            self._enterprise_ndiag_signal_collection = signal_collection
+            self._enterprise_ndiag_pv = pv
+            self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
+            self._enterprise_ndiag_name_to_i = name_to_i
+            self._enterprise_omit_gaussian_normalization = True
+            self._enterprise_delay_offset = None
+            self._enterprise_delay_jacobian = None
+            self._enterprise_delay_hessian = None
+            self._enterprise_delay_poly_exponents = None
+            self._enterprise_delay_poly_coefficients = None
+            self._enterprise_delay_poly_degree = None
+            self._enterprise_delay_design_matrix = None
+            self._enterprise_delay_design_sign = None
+            self._enterprise_delay_design_columns = None
+            self._enterprise_delay_design_validation = {"available": False}
+            self._enterprise_delay_reference_z = z0.astype(float, copy=True)
+            self._last_timing_z = None
+            self._last_residual = None
+            self._enterprise_delay_exact_calls = 0
+            self._enterprise_delay_direct_calls = 0
+            x0_fast = np.asarray([x0[name_to_i[n]] if n in name_to_i else self.pv.x0[i] for i, n in enumerate(self.pv.names)], dtype=float)
+            ndiag_report = self.configure_enterprise_ndiag_mode(
+                mode=ndiag_mode,
+                x0_fast=x0_fast,
+                guard_draws=int(ndiag_guard_draws),
+                guard_tol=float(ndiag_guard_tol),
+            )
+            self._enterprise_delay_calibration_report = {
+                "available": bool(passed),
+                "mode": "enterprise_get_delay_libstempo_direct",
+                "reference_z": [float(v) for v in z0],
+                "timing_params": list(keys),
+                "tmparams_orig_errors": [float(v) for v in orig_errors],
+                "delay0_summary": _summary_stats(delay0),
+                "reference_residual_source": self._enterprise_reference_residual_source,
+                "reference_residual_summary": _summary_stats(self._enterprise_reference_residuals),
+                "direct_validation": dict(self._enterprise_delay_direct_validation),
+                "validation_tol": float(validation_tol),
+                "ndiag_calibration": ndiag_report,
+                "note": "direct libstempo implementation of enterprise_extensions.timing.tm_delay; bypasses SignalCollection.get_delay in loglike after setup validation",
+            }
+            if not passed:
+                # Do not use a silently inaccurate direct bridge.  Leave a clear
+                # report and let caller fall back to exact SignalCollection mode.
+                self._enterprise_delay_direct_t2pulsar = None
+                self._enterprise_delay_direct_base = None
+                self._enterprise_delay_calibration_report["error"] = "direct validation exceeded tolerance"
+            return dict(self._enterprise_delay_calibration_report)
+        except Exception as exc:
+            self._enterprise_delay_direct_t2pulsar = None
+            self._enterprise_delay_direct_base = None
+            self._enterprise_delay_direct_validation = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+            self._enterprise_delay_calibration_report = {
+                "available": False,
+                "mode": "enterprise_get_delay_libstempo_direct",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            return dict(self._enterprise_delay_calibration_report)
 
     def _local_formula_ndiag(self, x: Array, *, calibrated: bool = True) -> Array:
         """Evaluate the local EFAC/T2EQUAD white-noise diagonal.
@@ -799,6 +1359,10 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_poly_exponents = None
             self._enterprise_delay_poly_coefficients = None
             self._enterprise_delay_poly_degree = None
+            self._enterprise_delay_design_matrix = None
+            self._enterprise_delay_design_sign = None
+            self._enterprise_delay_design_columns = None
+            self._enterprise_delay_design_validation = {"available": False}
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -1103,6 +1667,10 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_poly_exponents = None
             self._enterprise_delay_poly_coefficients = None
             self._enterprise_delay_poly_degree = None
+            self._enterprise_delay_design_matrix = None
+            self._enterprise_delay_design_sign = None
+            self._enterprise_delay_design_columns = None
+            self._enterprise_delay_design_validation = {"available": False}
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
@@ -1130,11 +1698,30 @@ class FastSinglePulsarWoodburyTarget:
         if self._last_timing_z is not None and np.array_equal(z, self._last_timing_z):
             self.residual_cache_hits += 1
             return np.asarray(self._last_residual, dtype=float)
+        # v0.12.7 deterministic timing-design-matrix bridge: no enterprise or
+        # libstempo calls inside loglike() when setup validation passes.
+        if self._enterprise_delay_design_matrix is not None and self._enterprise_delay_offset is not None:
+            zref = np.zeros_like(z) if self._enterprise_delay_reference_z is None else np.asarray(self._enterprise_delay_reference_z, dtype=float).reshape(-1)
+            dz = z - zref
+            delay = np.asarray(self._enterprise_delay_offset, dtype=float).reshape(-1) + float(self._enterprise_delay_design_sign or 1.0) * (np.asarray(self._enterprise_delay_design_matrix, dtype=float) @ dz)
+            self._enterprise_delay_design_calls += 1
+            base = self._enterprise_reference_residuals
+            if base is None:
+                base = self.engine.reference_residuals()
+            r = np.asarray(base, dtype=float).reshape(-1) - delay
+        # v0.12.6 direct libstempo bridge: exact enterprise timing delay without
+        # SignalCollection.get_delay dispatch overhead, if setup validation passed.
+        elif self._enterprise_delay_direct_t2pulsar is not None and self._enterprise_delay_direct_base is not None:
+            delay = self._direct_enterprise_get_delay(z)
+            base = self._enterprise_reference_residuals
+            if base is None:
+                base = self._enterprise_delay_direct_base
+            r = np.asarray(base, dtype=float).reshape(-1) - delay
         # v0.11.8 exact enterprise get_delay bridge.  This is the parity-correct
         # residual convention for enterprise SignalCollection: _residuals -
         # get_delay(params).  It avoids affine finite-difference error in timing
         # coordinates while keeping custom white/RN Woodbury algebra.
-        if self._enterprise_delay_poly_coefficients is not None and self._enterprise_delay_poly_exponents is not None:
+        elif self._enterprise_delay_poly_coefficients is not None and self._enterprise_delay_poly_exponents is not None:
             zref = np.zeros_like(z) if self._enterprise_delay_reference_z is None else np.asarray(self._enterprise_delay_reference_z, dtype=float).reshape(-1)
             dz = z - zref
             A = self._poly_design(dz.reshape(1, -1), self._enterprise_delay_poly_exponents)
@@ -1295,14 +1882,34 @@ class FastSinglePulsarWoodburyTarget:
             "timing_scale_report": list(getattr(self.engine, "_fast_enterprise_timing_scale_report", [])),
             "enterprise_delay_calibration": dict(getattr(self, "_enterprise_delay_calibration_report", {"available": False})),
             "residual_convention": (
-                ("enterprise_signal_collection_residuals_minus_enterprise_get_delay_exact"
-                 if getattr(self, "_enterprise_reference_residuals", None) is not None
-                 else "raw_residuals_minus_enterprise_get_delay_exact")
-                if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None
-                else ((("enterprise_signal_collection_residuals_minus_enterprise_get_delay_polynomial" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_polynomial") if getattr(self, "_enterprise_delay_poly_coefficients", None) is not None else (("enterprise_signal_collection_residuals_minus_enterprise_get_delay_quadratic" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_quadratic") if getattr(self, "_enterprise_delay_hessian", None) is not None else ("enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine" if getattr(self, "_enterprise_reference_residuals", None) is not None else "raw_residuals_minus_enterprise_get_delay_affine"))) if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else "raw_libstempo_residuals_mutated_timing")
+                "enterprise_signal_collection_residuals_minus_design_matrix_get_delay"
+                if getattr(self, "_enterprise_delay_design_matrix", None) is not None else
+                "enterprise_signal_collection_residuals_minus_libstempo_direct_get_delay"
+                if getattr(self, "_enterprise_delay_direct_t2pulsar", None) is not None else
+                "enterprise_signal_collection_residuals_minus_enterprise_get_delay_exact"
+                if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None and getattr(self, "_enterprise_reference_residuals", None) is not None else
+                "raw_residuals_minus_enterprise_get_delay_exact"
+                if getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None else
+                "enterprise_signal_collection_residuals_minus_enterprise_get_delay_polynomial"
+                if getattr(self, "_enterprise_delay_poly_coefficients", None) is not None and getattr(self, "_enterprise_reference_residuals", None) is not None else
+                "raw_residuals_minus_enterprise_get_delay_polynomial"
+                if getattr(self, "_enterprise_delay_poly_coefficients", None) is not None else
+                "enterprise_signal_collection_residuals_minus_enterprise_get_delay_quadratic"
+                if getattr(self, "_enterprise_delay_hessian", None) is not None and getattr(self, "_enterprise_reference_residuals", None) is not None else
+                "raw_residuals_minus_enterprise_get_delay_quadratic"
+                if getattr(self, "_enterprise_delay_hessian", None) is not None else
+                "enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine"
+                if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") and getattr(self, "_enterprise_reference_residuals", None) is not None else
+                "raw_residuals_minus_enterprise_get_delay_affine"
+                if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else
+                "raw_libstempo_residuals_mutated_timing"
             ),
             "enterprise_reference_residual_source": str(getattr(self, "_enterprise_reference_residual_source", "unknown")),
             "enterprise_delay_exact_calls": int(getattr(self, "_enterprise_delay_exact_calls", 0)),
+            "enterprise_delay_direct_calls": int(getattr(self, "_enterprise_delay_direct_calls", 0)),
+            "enterprise_delay_direct_validation": dict(getattr(self, "_enterprise_delay_direct_validation", {"available": False})),
+            "enterprise_delay_design_calls": int(getattr(self, "_enterprise_delay_design_calls", 0)),
+            "enterprise_delay_design_validation": dict(getattr(self, "_enterprise_delay_design_validation", {"available": False})),
             "enterprise_ndiag_mode": str(getattr(self, "_enterprise_ndiag_mode", "unknown")),
             "enterprise_ndiag_calibration": dict(getattr(self, "_enterprise_ndiag_calibration_report", {"available": False})),
             "enterprise_ndiag_guard": dict(getattr(self, "_enterprise_ndiag_guard_report", {"available": False})),
@@ -1315,8 +1922,8 @@ class FastSinglePulsarWoodburyTarget:
             "noise_cache_indices": [int(i) for i in getattr(self, "_noise_indices", [])],
             "white_cache_indices": [int(i) for i in getattr(self, "_white_indices", [])],
             "gaussian_normalization_convention": "enterprise_omits_nlog2pi" if getattr(self, "_enterprise_omit_gaussian_normalization", False) else "full_gaussian_includes_nlog2pi",
-            "enterprise_calls_inside_loglike": bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)),
-            "production_fast_mode": "no_enterprise_calls_in_loglike" if not bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)) else "hybrid_enterprise_bridge",
+            "enterprise_calls_inside_loglike": bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_delay_direct_t2pulsar", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)),
+            "production_fast_mode": ("design_matrix_get_delay" if getattr(self, "_enterprise_delay_design_matrix", None) is not None else ("direct_libstempo_get_delay" if getattr(self, "_enterprise_delay_direct_t2pulsar", None) is not None else ("no_enterprise_calls_in_loglike" if not bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)) else "hybrid_enterprise_bridge"))),
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),
@@ -1412,6 +2019,8 @@ def calibrate_fast_target_from_built(
 
     ``mode='exact'`` (default from v0.11.8) keeps a SignalCollection reference
     and evaluates deterministic timing delay exactly for each timing vector.
+    ``mode='direct'`` computes the enterprise timing delay through the live
+    enterprise libstempo pulsar, bypassing SignalCollection.get_delay.
     ``mode='affine'`` keeps the older no-enterprise-call-in-loop surrogate.
     ``mode='none'`` leaves the libstempo mutated-residual convention.
     """
@@ -1421,6 +2030,71 @@ def calibrate_fast_target_from_built(
         if mode in {"none", "off", "disabled"}:
             fast._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals"}
             return dict(fast._enterprise_delay_calibration_report)
+        if mode in {"design", "design_matrix", "m_matrix", "mmat", "timing_design", "linear_timing", "precomputed_timing"}:
+            enterprise_pulsar = getattr(getattr(built, "model", None), "pulsar", None)
+            rep = fast.attach_enterprise_delay_design_matrix(
+                signal_collection=sc,
+                enterprise_pulsar=enterprise_pulsar,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                ndiag_mode=ndiag_mode,
+                ndiag_guard_draws=int(ndiag_guard_draws),
+                ndiag_guard_tol=float(ndiag_guard_tol),
+                validation_eps=(0.25 if (not np.isfinite(float(eps)) or float(eps) <= 1.0e-3) else float(eps)),
+                validation_tol=1.0e-8,
+                allow_unvalidated=False,
+            )
+            if rep.get("available"):
+                return rep
+            design_error = rep.get("error", "timing design matrix get_delay unavailable or failed validation")
+            rep = fast.attach_enterprise_delay_exact(
+                signal_collection=sc,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                ndiag_mode=ndiag_mode,
+                ndiag_guard_draws=int(ndiag_guard_draws),
+                ndiag_guard_tol=float(ndiag_guard_tol),
+            )
+            if rep.get("available"):
+                rep = dict(rep)
+                rep["design_matrix_mode_error"] = design_error
+                fast._enterprise_delay_calibration_report = rep
+                return rep
+        if mode in {"direct", "libstempo_direct", "direct_libstempo", "fast_get_delay", "get_delay_direct"}:
+            enterprise_pulsar = getattr(getattr(built, "model", None), "pulsar", None)
+            rep = fast.attach_enterprise_delay_libstempo_direct(
+                signal_collection=sc,
+                enterprise_pulsar=enterprise_pulsar,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                ndiag_mode=ndiag_mode,
+                ndiag_guard_draws=int(ndiag_guard_draws),
+                ndiag_guard_tol=float(ndiag_guard_tol),
+                validation_eps=(0.25 if (not np.isfinite(float(eps)) or float(eps) <= 1.0e-3) else float(eps)),
+                validation_tol=1.0e-10,
+            )
+            if rep.get("available"):
+                return rep
+            # Fall back to exact SignalCollection bridge if direct validation is
+            # unavailable or not exact enough.  Preserve the direct failure.
+            exact_error = rep.get("error", "direct libstempo get_delay unavailable")
+            rep = fast.attach_enterprise_delay_exact(
+                signal_collection=sc,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                ndiag_mode=ndiag_mode,
+                ndiag_guard_draws=int(ndiag_guard_draws),
+                ndiag_guard_tol=float(ndiag_guard_tol),
+            )
+            if rep.get("available"):
+                rep = dict(rep)
+                rep["direct_mode_error"] = exact_error
+                fast._enterprise_delay_calibration_report = rep
+                return rep
         if mode in {"exact", "enterprise_exact", "get_delay_exact"}:
             rep = fast.attach_enterprise_delay_exact(
                 signal_collection=sc,

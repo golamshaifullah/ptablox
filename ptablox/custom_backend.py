@@ -1283,18 +1283,24 @@ class FastSinglePulsarWoodburyTarget:
         x0_enterprise: Array,
         enterprise_names: list[str],
         eps: float = 1.0e-4,
+        validation_eps: float = 0.25,
+        validation_tol: float = 1.0e-8,
     ) -> dict[str, Any]:
-        """Calibrate the enterprise timing-model delay used by SignalCollection.
+        """Calibrate a finite-difference timing-delay Jacobian.
 
-        enterprise SignalCollection evaluates the deterministic timing signal via
-        ``get_delay(params)`` and uses ``_residuals - delay`` in the likelihood
-        sufficient statistics.  For a fast standalone loop we approximate that
-        delay as affine in the timing coordinates near the enterprise x0:
+        The real J0030 diagnostics showed that enterprise ``get_delay`` is
+        locally linear in the F0/F1 enterprise timing coordinates to numerical
+        precision, while the static TEMPO2 design-matrix convention can be off
+        by microseconds because of column/sign/scale/reference conventions.
+
+        This calibrator therefore uses enterprise ``get_delay`` only at setup to
+        measure the Jacobian directly in the exact coordinates used by PTABlox:
 
             delay(z) ~= delay0 + J_delay @ (z - z0)
 
-        This is deliberately marked as a calibration layer; it can be checked by
-        the parity command and disabled if unavailable.
+        It tries several central-difference steps and validates each candidate
+        against held-out probes.  The selected Jacobian is then used in
+        ``loglike()`` with no enterprise/libstempo calls in the hot loop.
         """
         try:
             x0 = np.asarray(x0_enterprise, dtype=float).reshape(-1)
@@ -1304,31 +1310,110 @@ class FastSinglePulsarWoodburyTarget:
             delay0 = _as_vector_or_none(signal_collection.get_delay(params0))
             if delay0 is None or delay0.size != self.toa_table.nobs:
                 raise ValueError("enterprise get_delay(params0) did not return an nobs vector")
-            J = np.empty((delay0.size, len(self.timing_params)), dtype=float)
-            rows: list[dict[str, Any]] = []
-            for j, p in enumerate(self.timing_params):
-                pname = _timing_scalar_name(self.pulsar, j)
-                idx = name_to_i[pname]
-                # Use a small but visible dimensionless step.  timing_block delay
-                # is near-linear for F0/F1; central difference avoids relying on
-                # one-sided prior geometry.
-                step = float(eps)
-                xp = x0.copy(); xm = x0.copy()
-                xp[idx] += step; xm[idx] -= step
-                dp = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xp)))
-                dm = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xm)))
-                if dp is None or dm is None or dp.shape != delay0.shape or dm.shape != delay0.shape:
-                    raise ValueError(f"enterprise get_delay finite difference failed for {pname}")
-                col = (dp - dm) / (2.0 * step)
-                J[:, j] = col
-                rows.append({
-                    "name": p,
-                    "parameter": pname,
-                    "eps": step,
-                    "column_rms": float(np.sqrt(np.mean(col * col))),
-                    "column_max_abs": float(np.max(np.abs(col))),
-                    "column_norm": float(np.linalg.norm(col)),
-                })
+
+            def delay_at_z(z: Array) -> Array:
+                xprobe = x0.copy()
+                zz = np.asarray(z, dtype=float).reshape(-1)
+                for jj in range(len(self.timing_params)):
+                    pname = _timing_scalar_name(self.pulsar, jj)
+                    xprobe[int(name_to_i[pname])] = float(zz[jj])
+                val = _as_vector_or_none(signal_collection.get_delay(pv.to_dict(xprobe)))
+                if val is None or val.shape != delay0.shape:
+                    raise ValueError("enterprise get_delay validation returned invalid shape")
+                return np.asarray(val, dtype=float).reshape(-1)
+
+            # Candidate steps in dimensionless enterprise timing coordinates.
+            # Include the requested eps but also robust steps identified by the
+            # design-matrix diagnostic.  Tiny steps can be numerically fragile;
+            # moderate steps are better for F0/F1 because get_delay is linear.
+            steps: list[float] = []
+            for val in [eps, 1.0e-4, 1.0e-3, 1.0e-2, 5.0e-2, 2.5e-1, 5.0e-1]:
+                try:
+                    vv = abs(float(val))
+                except Exception:
+                    continue
+                if np.isfinite(vv) and vv > 0.0 and all(abs(vv - u) > 1.0e-15 for u in steps):
+                    steps.append(vv)
+            if not steps:
+                steps = [2.5e-1]
+
+            veps = abs(float(validation_eps)) if np.isfinite(float(validation_eps)) and float(validation_eps) != 0.0 else 2.5e-1
+            probes: list[Array] = [z0]
+            for j in range(len(self.timing_params)):
+                zp = z0.copy(); zp[j] += veps
+                zm = z0.copy(); zm[j] -= veps
+                probes.extend([zp, zm])
+            if len(self.timing_params) >= 2:
+                zpp = z0.copy(); zpp[:2] += veps
+                zpm = z0.copy(); zpm[0] += veps; zpm[1] -= veps
+                probes.extend([zpp, zpm])
+
+            candidates: list[dict[str, Any]] = []
+            best: dict[str, Any] | None = None
+            best_J: Array | None = None
+            best_rows: list[dict[str, Any]] | None = None
+            for step in steps:
+                J = np.empty((delay0.size, len(self.timing_params)), dtype=float)
+                rows: list[dict[str, Any]] = []
+                ok = True
+                try:
+                    for j, p in enumerate(self.timing_params):
+                        pname = _timing_scalar_name(self.pulsar, j)
+                        zp = z0.copy(); zm = z0.copy()
+                        zp[j] += step; zm[j] -= step
+                        dp = delay_at_z(zp)
+                        dm = delay_at_z(zm)
+                        col = (dp - dm) / (2.0 * step)
+                        J[:, j] = col
+                        rows.append({
+                            "name": str(p),
+                            "parameter": str(pname),
+                            "eps": float(step),
+                            "column_rms": float(np.sqrt(np.mean(col * col))),
+                            "column_max_abs": float(np.max(np.abs(col))),
+                            "column_norm": float(np.linalg.norm(col)),
+                        })
+                    max_abs = 0.0
+                    rms_vals: list[float] = []
+                    for zprobe in probes:
+                        dz = np.asarray(zprobe, dtype=float).reshape(-1) - z0
+                        pred = np.asarray(delay0, dtype=float).reshape(-1) + J @ dz
+                        exact = delay_at_z(zprobe)
+                        diff = pred - exact
+                        max_abs = max(max_abs, float(np.max(np.abs(diff))))
+                        rms_vals.append(float(np.sqrt(np.mean(diff * diff))))
+                    score = float(max_abs)
+                    rec = {
+                        "eps": float(step),
+                        "ok": True,
+                        "max_abs_diff_get_delay": float(max_abs),
+                        "rms_diff_get_delay_max_probe": float(max(rms_vals) if rms_vals else 0.0),
+                        "n_validation_points": int(len(probes)),
+                        "score": score,
+                    }
+                except Exception as exc:
+                    ok = False
+                    rec = {
+                        "eps": float(step),
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "score": float("inf"),
+                    }
+                candidates.append(dict(rec))
+                if ok and (best is None or float(rec["score"]) < float(best.get("score", float("inf")))):
+                    best = dict(rec)
+                    best_J = J.astype(float, copy=True)
+                    best_rows = list(rows)
+
+            if best is None or best_J is None or best_rows is None:
+                raise ValueError("finite-difference timing-delay Jacobian failed for all candidate steps")
+            passed = bool(float(best.get("score", float("inf"))) <= float(validation_tol))
+            if not passed:
+                raise ValueError(
+                    "finite-difference timing-delay Jacobian validation exceeded tolerance: "
+                    f"score={best.get('score')} tol={validation_tol} best_eps={best.get('eps')}"
+                )
+
             ref_resid = None
             ref_source = "libstempo_reference_residuals"
             try:
@@ -1348,13 +1433,13 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_ndiag_x0 = x0.astype(float, copy=True)
             self._enterprise_ndiag_name_to_i = name_to_i
             self._enterprise_delay_exact_signal_collection = None
-            self._enterprise_delay_exact_pv = None
-            self._enterprise_delay_exact_x0 = None
-            self._enterprise_delay_exact_name_to_i = None
+            self._enterprise_delay_exact_pv = pv
+            self._enterprise_delay_exact_x0 = x0.astype(float, copy=True)
+            self._enterprise_delay_exact_name_to_i = name_to_i
             self._enterprise_delay_exact_calls = 0
             self._enterprise_omit_gaussian_normalization = True
             self._enterprise_delay_offset = delay0.astype(float, copy=True)
-            self._enterprise_delay_jacobian = J.astype(float, copy=True)
+            self._enterprise_delay_jacobian = best_J.astype(float, copy=True)
             self._enterprise_delay_hessian = None
             self._enterprise_delay_poly_exponents = None
             self._enterprise_delay_poly_coefficients = None
@@ -1363,23 +1448,30 @@ class FastSinglePulsarWoodburyTarget:
             self._enterprise_delay_design_sign = None
             self._enterprise_delay_design_columns = None
             self._enterprise_delay_design_validation = {"available": False}
+            self._enterprise_delay_direct_t2pulsar = None
+            self._enterprise_delay_direct_base = None
             self._enterprise_delay_reference_z = z0.astype(float, copy=True)
             self._last_timing_z = None
             self._last_residual = None
             self._enterprise_delay_calibration_report = {
                 "available": True,
-                "mode": "enterprise_get_delay_affine",
+                "mode": "enterprise_get_delay_fd_jacobian",
                 "reference_z": [float(v) for v in z0],
                 "delay0_summary": _summary_stats(delay0),
-                "jacobian_summary": _summary_stats(J),
+                "jacobian_summary": _summary_stats(best_J),
                 "reference_residual_source": ref_source,
                 "reference_residual_summary": _summary_stats(ref_resid) if ref_resid is not None else _summary_stats(self.engine.reference_residuals()),
-                "columns": rows,
-                "eps": float(eps),
-                "note": "production fast mode: local affine enterprise get_delay surrogate; no enterprise get_delay calls inside loglike",
+                "columns": best_rows,
+                "selected_eps": float(best.get("eps")),
+                "validation_eps": float(veps),
+                "validation_tol": float(validation_tol),
+                "validation": dict(best),
+                "finite_difference_candidates": candidates,
+                "setup_get_delay_evaluations": int(1 + len(steps) * (2 * len(self.timing_params) + len(probes))),
+                "note": "production fast mode: finite-difference enterprise get_delay Jacobian measured at setup; no enterprise/libstempo calls inside loglike",
             }
         except Exception as exc:
-            self._enterprise_delay_calibration_report = {"available": False, "mode": "uncalibrated_raw_libstempo_residuals", "error": f"{type(exc).__name__}: {exc}"}
+            self._enterprise_delay_calibration_report = {"available": False, "mode": "enterprise_get_delay_fd_jacobian", "error": f"{type(exc).__name__}: {exc}"}
         return dict(self._enterprise_delay_calibration_report)
 
 
@@ -1898,8 +1990,12 @@ class FastSinglePulsarWoodburyTarget:
                 if getattr(self, "_enterprise_delay_hessian", None) is not None and getattr(self, "_enterprise_reference_residuals", None) is not None else
                 "raw_residuals_minus_enterprise_get_delay_quadratic"
                 if getattr(self, "_enterprise_delay_hessian", None) is not None else
+                "enterprise_signal_collection_residuals_minus_enterprise_get_delay_fd_jacobian"
+                if getattr(self, "_enterprise_delay_calibration_report", {}).get("mode") == "enterprise_get_delay_fd_jacobian" and getattr(self, "_enterprise_reference_residuals", None) is not None else
                 "enterprise_signal_collection_residuals_minus_enterprise_get_delay_affine"
                 if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") and getattr(self, "_enterprise_reference_residuals", None) is not None else
+                "raw_residuals_minus_enterprise_get_delay_fd_jacobian"
+                if getattr(self, "_enterprise_delay_calibration_report", {}).get("mode") == "enterprise_get_delay_fd_jacobian" else
                 "raw_residuals_minus_enterprise_get_delay_affine"
                 if getattr(self, "_enterprise_delay_calibration_report", {}).get("available") else
                 "raw_libstempo_residuals_mutated_timing"
@@ -1923,7 +2019,7 @@ class FastSinglePulsarWoodburyTarget:
             "white_cache_indices": [int(i) for i in getattr(self, "_white_indices", [])],
             "gaussian_normalization_convention": "enterprise_omits_nlog2pi" if getattr(self, "_enterprise_omit_gaussian_normalization", False) else "full_gaussian_includes_nlog2pi",
             "enterprise_calls_inside_loglike": bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_delay_direct_t2pulsar", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)),
-            "production_fast_mode": ("design_matrix_get_delay" if getattr(self, "_enterprise_delay_design_matrix", None) is not None else ("direct_libstempo_get_delay" if getattr(self, "_enterprise_delay_direct_t2pulsar", None) is not None else ("no_enterprise_calls_in_loglike" if not bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)) else "hybrid_enterprise_bridge"))),
+            "production_fast_mode": ("design_matrix_get_delay" if getattr(self, "_enterprise_delay_design_matrix", None) is not None else ("direct_libstempo_get_delay" if getattr(self, "_enterprise_delay_direct_t2pulsar", None) is not None else ("fd_jacobian_get_delay" if getattr(self, "_enterprise_delay_calibration_report", {}).get("mode") == "enterprise_get_delay_fd_jacobian" else ("no_enterprise_calls_in_loglike" if not bool(getattr(self, "_enterprise_delay_exact_signal_collection", None) is not None or getattr(self, "_enterprise_use_exact_ndiag", False)) else "hybrid_enterprise_bridge")))), 
             "timing_params": list(self.timing_params),
             "backend_labels": list(self.backend_labels),
             "parameter_names": list(self.pv.names),
@@ -2021,7 +2117,7 @@ def calibrate_fast_target_from_built(
     and evaluates deterministic timing delay exactly for each timing vector.
     ``mode='direct'`` computes the enterprise timing delay through the live
     enterprise libstempo pulsar, bypassing SignalCollection.get_delay.
-    ``mode='affine'`` keeps the older no-enterprise-call-in-loop surrogate.
+    ``mode='fd_jacobian'``/``affine`` measures a finite-difference Jacobian once and uses it in the no-enterprise-call-in-loop path.
     ``mode='none'`` leaves the libstempo mutated-residual convention.
     """
     mode = str(mode or "exact").lower()
@@ -2111,7 +2207,20 @@ def calibrate_fast_target_from_built(
             exact_error = rep.get("error")
         else:
             exact_error = None
-        if mode in {"polynomial", "poly", "poly4", "quartic", "local_polynomial", "cubic", "poly3"}:
+        if mode in {"fd", "fd_jacobian", "finite_difference", "finite_difference_jacobian", "linear_fd", "affine", "linear", "local_affine"}:
+            fd_eps = float(eps)
+            if not np.isfinite(fd_eps) or fd_eps <= 0.0:
+                fd_eps = 0.25
+            rep = fast.calibrate_enterprise_delay(
+                signal_collection=sc,
+                pv=built.pv,
+                x0_enterprise=np.asarray(built.pv.x0, dtype=float),
+                enterprise_names=list(built.pv.names),
+                eps=fd_eps,
+                validation_eps=(0.25 if (not np.isfinite(fd_eps) or fd_eps <= 1.0e-3) else max(0.25, fd_eps)),
+                validation_tol=1.0e-8,
+            )
+        elif mode in {"polynomial", "poly", "poly4", "quartic", "local_polynomial", "cubic", "poly3"}:
             peps = float(eps)
             if not np.isfinite(peps) or peps <= 1.0e-3:
                 peps = 0.5
@@ -3042,7 +3151,7 @@ def fast_backend_debug_parity_config(
         "Do not use fast backend for inference unless ok=true or the only discrepancy is a proven constant offset.",
         "If first_failing_layer_guess is timing_parameter_mapping_or_residuals, inspect timing physical/scaled coordinates and residual_change rows first.",
         "Enterprise introspection uses private enterprise APIs when available; missing methods are reported, not fatal.",
-        "v0.12.4 supports exact, quadratic, affine, and none enterprise delay modes. Production fast mode defaults to quadratic; exact remains the parity oracle.",
+        "v0.12.8 supports exact, fd_jacobian, design_matrix, direct, quadratic/poly, affine, and none enterprise delay modes. Production fast mode defaults to fd_jacobian; exact remains the parity oracle.",
     ]
     if out is not None:
         write_json(out, report)

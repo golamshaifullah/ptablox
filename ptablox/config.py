@@ -212,7 +212,25 @@ def default_j0030_config() -> dict[str, Any]:
         },
         'sampler': {
             'timing_scale': 5e-4,
-            'quad_step': 1e-3,
+            'quad_step': 0.05,
+            'timing_da': {
+                'enabled': True,
+                'blocks': 'auto',
+                'hessian': 'auto',
+                'max_full_block_size': 3,
+                'max_block_size': 4,
+                'fd_step': 0.05,
+                'exact_stage_two_required': True,
+            },
+            'timing_scales': {
+                'spin': 0.08,
+                'astrometry': 0.08,
+                'dispersion': 0.08,
+                'binary': 0.05,
+                'glitch': 0.03,
+                'jump': 0.03,
+                'other': 0.05,
+            },
             'scales': {
                 'white': 0.02,
                 'ecorr': 0.02,
@@ -286,7 +304,7 @@ def make_single_pulsar_config(
     dm_nfreq: Any = None,
     chrom_nfreq: Any = None,
     outdir: str | None = None,
-    timing_params: list[str] | None = None,
+    timing_params: list[str] | str | None = None,
     niter: int = 10000,
     burn: int = 2000,
     checkpoint_interval: int = 500,
@@ -307,7 +325,7 @@ def make_single_pulsar_config(
     red = _none_or_int_config(freq.get('red'))
     dm = _none_or_int_config(freq.get('dm'))
     chrom = _none_or_int_config(freq.get('chrom'))
-    timing_params = list(timing_params or ['F0', 'F1'])
+    timing_params = ['F0', 'F1'] if timing_params is None else timing_params
     if outdir is None:
         safe = pulsar.replace('+', 'p').replace('-', 'm')
         outdir = f'./ptablox_runs/{safe}_single_pulsar'
@@ -380,7 +398,25 @@ def make_single_pulsar_config(
         },
         'sampler': {
             'timing_scale': 5e-4,
-            'quad_step': 1e-3,
+            'quad_step': 0.05,
+            'timing_da': {
+                'enabled': True,
+                'blocks': 'auto',
+                'hessian': 'auto',
+                'max_full_block_size': 3,
+                'max_block_size': 4,
+                'fd_step': 0.05,
+                'exact_stage_two_required': True,
+            },
+            'timing_scales': {
+                'spin': 0.08,
+                'astrometry': 0.08,
+                'dispersion': 0.08,
+                'binary': 0.05,
+                'glitch': 0.03,
+                'jump': 0.03,
+                'other': 0.05,
+            },
             'scales': {
                 'timing': 5e-4,
                 'white': 0.02,

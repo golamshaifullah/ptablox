@@ -9,7 +9,7 @@ import numpy as np
 
 from .config import load_config, write_config
 from .io import ensure_dir, write_json, write_chain_npz, write_chain_csv, load_chain_npz
-from .diagnostics import acceptance_by_move, stage_counts, summarize_chain, posterior_summary, tune_suggestions, compare_summaries, da_efficiency_report
+from .diagnostics import acceptance_by_move, stage_counts, stage_counts_by_move, summarize_chain, posterior_summary, tune_suggestions, compare_summaries, da_efficiency_report
 from .sampler import BlockedMetropolisWithinGibbs
 from .proposals.gaussian import GaussianBlockProposal
 from .libstempo_utils import libstempo_kwargs_from_config, libstempo_loader_report
@@ -108,25 +108,19 @@ def build_full_timing_components_run(config: dict[str, Any]) -> BuiltRun:
     import libstempo as T
     from .enterprise.components import full_timing_component_suite
     from .enterprise.model_builder import build_component_pulsar_pta
-    from .enterprise.vector import EnterpriseVectorLogPosterior
     from .parameters import parameter_vector_from_enterprise
-    from .likelihood.enterprise_fast import QuadraticBlockFastLogLike
+    from .timing_selection import resolve_timing_parameters
 
     data = config.get('data', {})
     model_cfg = config.get('model', {})
-    sampler_cfg = config.get('sampler', {})
-    run_cfg = config.get('run', {})
     par = data.get('par')
     tim = data.get('tim')
     if not par or not tim:
         raise ValueError('config.data.par and config.data.tim are required')
     maxobs = int(data.get('maxobs', 5000))
     t2p = T.tempopulsar(parfile=par, timfile=tim, maxobs=maxobs)
-    available = {str(p) for p in t2p.pars()}
-    requested = list(model_cfg.get('timing_params', ['F0', 'F1']))
-    tmparams = [p for p in requested if p in available]
-    if not tmparams:
-        raise ValueError(f'None of requested timing parameters are available: {requested}')
+    selection = resolve_timing_parameters(t2p, model_cfg.get('timing_params', ['F0', 'F1']))
+    tmparams = list(selection.selected)
     comps = full_timing_component_suite(
         timing_params=tmparams,
         nfreq=int(model_cfg.get('nfreq', 5)),
@@ -136,28 +130,13 @@ def build_full_timing_components_run(config: dict[str, Any]) -> BuiltRun:
         expdip_tmax=float(model_cfg.get('expdip_tmax', 55000.0)),
         include_expdip=bool(model_cfg.get('include_expdip', True)),
     )
-    model = build_component_pulsar_pta(t2p, comps, keep_t2pulsar=True, label=str(model_cfg.get('label', 'ptablox_full_timing_components')))
+    model = build_component_pulsar_pta(
+        t2p,
+        comps,
+        keep_t2pulsar=True,
+        label=str(model_cfg.get('label', 'ptablox_full_timing_components')),
+    )
     pv = parameter_vector_from_enterprise(model.pta)
-    base_target = EnterpriseVectorLogPosterior(model.pta, pv)
-    target = CountingTarget(base_target)
-    rng = np.random.default_rng(int(run_cfg.get('seed', 314159)))
-    sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=rng)
-
-    timing_idx = pv.block_indices('timing')
-    timing_fast = None
-    if len(timing_idx):
-        timing_fast = QuadraticBlockFastLogLike.from_exact(target.loglike, pv.x0, timing_idx, step=float(sampler_cfg.get('quad_step', 1e-3)))
-        sampler.add_delayed_acceptance_move('timing_da', GaussianBlockProposal(timing_idx, np.eye(len(timing_idx)), scale=float(sampler_cfg.get('timing_scale', 5e-4))), timing_fast)
-
-    scales = dict(sampler_cfg.get('scales', {}))
-    defaults = {'white': 0.02, 'ecorr': 0.02, 'red': 0.05, 'dm': 0.05, 'scattering': 0.05, 'solar_wind': 0.05, 'expdip': 0.02, 'glitch': 5e-4, 'other': 0.02}
-    for k, v in defaults.items():
-        scales.setdefault(k, v)
-    for block, idx in pv.blocks().items():
-        if block == 'timing' or len(idx) == 0:
-            continue
-        sampler.add_mh_move(block, GaussianBlockProposal(idx, np.eye(len(idx)), scale=float(scales.get(block, scales.get('other', 0.02)))))
-
     metadata = {
         'par': par,
         'tim': tim,
@@ -165,43 +144,157 @@ def build_full_timing_components_run(config: dict[str, Any]) -> BuiltRun:
         'component_kinds': [c.kind for c in comps],
         'component_kwargs': [c.kwargs for c in comps],
         'timing_params': tmparams,
-        'names': pv.names,
-        'blocks': {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
-        'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
-        'initial_scales': proposal_scales(sampler),
-        'active_white_noise': _active_white_noise_metadata(pv.names),
+        'timing_parameter_selection': selection.report(),
     }
-    return BuiltRun(model=model, pv=pv, target=target, sampler=sampler, timing_fast=timing_fast, metadata=metadata)
+    return _build_sampler_from_model(config, model, pv, metadata)
 
 
+def _timing_scale_for_block(sampler_cfg: dict[str, Any], block: str) -> float:
+    block_scales = sampler_cfg.get('timing_scales', {})
+    if isinstance(block_scales, dict):
+        if block in block_scales:
+            return float(block_scales[block])
+        base = block.split("_", 1)[0]
+        if base in block_scales:
+            return float(block_scales[base])
+    scales = sampler_cfg.get('scales', {})
+    if isinstance(scales, dict):
+        if f'timing:{block}' in scales:
+            return float(scales[f'timing:{block}'])
+        if 'timing' in scales:
+            return float(scales['timing'])
+    return float(sampler_cfg.get('timing_scale', 0.05))
+
+
+def _split_large_timing_blocks(blocks: dict[str, np.ndarray], max_size: int) -> dict[str, np.ndarray]:
+    max_size = int(max_size)
+    if max_size < 1:
+        raise ValueError('sampler.timing_da.max_block_size must be >= 1')
+    out: dict[str, np.ndarray] = {}
+    for name, idx in blocks.items():
+        idx = np.asarray(idx, dtype=int)
+        if idx.size <= max_size:
+            out[name] = idx
+            continue
+        for start in range(0, idx.size, max_size):
+            number = start // max_size + 1
+            out[f'{name}_{number}'] = idx[start:start + max_size]
+    return out
 
 
 def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata: dict[str, Any]) -> BuiltRun:
-    """Shared v0.5 runner construction for an already-built enterprise model."""
-    from .enterprise.vector import EnterpriseVectorLogPosterior
-    from .likelihood.enterprise_fast import QuadraticBlockFastLogLike
+    """Build exact Enterprise/TEMPO2 sampling with optional stage-one screening.
+
+    Timing delayed acceptance always performs the exact stage-two likelihood.
+    The frozen quadratic is only a proposal screen and is shared by all timing
+    blocks so every block sees one deterministic approximate target.
+    """
+    from .enterprise.vector import EnterpriseVectorLogPosterior, RollbackSafeEnterpriseVectorLogPosterior
+    from .likelihood.frozen_timing import FrozenBlockQuadraticLogLike
+    from .timing_selection import resolve_timing_blocks
+    from .kernels.random_scan import RandomScanTimingMove
 
     sampler_cfg = config.get('sampler', {})
     run_cfg = config.get('run', {})
-    base_target = EnterpriseVectorLogPosterior(model.pta, pv)
+    timing_names = [str(x) for x in extra_metadata.get('timing_params', [])]
+    psr = getattr(model, 'pulsar', None)
+    live_t2pulsar = getattr(psr, 't2pulsar', None)
+    timing_reference = getattr(psr, 'tmparams_orig', None)
+    if timing_names and live_t2pulsar is not None and timing_reference is not None:
+        guard_interval = int(
+            (sampler_cfg.get('timing_da', {}) or {}).get('state_guard_interval', 100)
+        )
+        base_target = RollbackSafeEnterpriseVectorLogPosterior(
+            model.pta,
+            pv,
+            t2pulsar=live_t2pulsar,
+            timing_reference=timing_reference,
+            timing_names=timing_names,
+            verify_interval=guard_interval,
+        )
+    else:
+        base_target = EnterpriseVectorLogPosterior(model.pta, pv)
     target = CountingTarget(base_target)
     rng = np.random.default_rng(int(run_cfg.get('seed', 314159)))
     sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=rng)
 
     timing_idx = pv.blocks().get('timing', np.asarray([], dtype=int))
     timing_fast = None
+    timing_metadata: dict[str, Any] = {
+        'enabled': False,
+        'exact_stage_two': True,
+        'timing_params': timing_names,
+    }
     if len(timing_idx):
-        timing_fast = QuadraticBlockFastLogLike.from_exact(
-            target.loglike,
-            pv.x0,
+        if len(timing_names) != len(timing_idx):
+            raise ValueError(
+                f"Nonlinear timing metadata mismatch: {len(timing_names)} TEMPO2 names "
+                f"for {len(timing_idx)} Enterprise timing coordinates"
+            )
+        da_cfg = sampler_cfg.get('timing_da', {})
+        if not isinstance(da_cfg, dict):
+            raise ValueError('sampler.timing_da must be a mapping')
+        timing_blocks = resolve_timing_blocks(
+            timing_names,
             timing_idx,
-            step=float(sampler_cfg.get('quad_step', 1e-3)),
+            da_cfg.get('blocks', 'auto'),
         )
-        sampler.add_delayed_acceptance_move(
-            'timing_da',
-            GaussianBlockProposal(timing_idx, np.eye(len(timing_idx)), scale=float(sampler_cfg.get('timing_scale', 5e-4))),
-            timing_fast,
+        timing_blocks = _split_large_timing_blocks(
+            timing_blocks,
+            int(da_cfg.get('max_block_size', 4)),
         )
+        use_da = bool(da_cfg.get('enabled', True))
+        if use_da:
+            timing_fast = FrozenBlockQuadraticLogLike.from_exact(
+                target.loglike,
+                pv.x0,
+                timing_idx,
+                timing_names,
+                timing_blocks,
+                step=da_cfg.get('fd_step', sampler_cfg.get('quad_step', 0.05)),
+                hessian=str(da_cfg.get('hessian', 'auto')),
+                max_full_block_size=int(da_cfg.get('max_full_block_size', 3)),
+                max_abs_element=da_cfg.get('max_abs_hessian_element', 1.0e12),
+            )
+        timing_proposals = {
+            block_name: GaussianBlockProposal(
+                idx,
+                np.eye(len(idx)),
+                scale=_timing_scale_for_block(sampler_cfg, block_name),
+                name=f'timing_{block_name}',
+            )
+            for block_name, idx in timing_blocks.items()
+        }
+        weights_cfg = da_cfg.get('block_weights', {})
+        if weights_cfg is not None and not isinstance(weights_cfg, dict):
+            raise ValueError('sampler.timing_da.block_weights must be a mapping')
+        random_scan = RandomScanTimingMove(
+            timing_proposals,
+            fast_loglike=timing_fast if use_da else None,
+            weights=weights_cfg or None,
+        )
+        sampler.add_custom_move('timing_random_scan', random_scan)
+        timing_metadata = {
+            'enabled': bool(use_da),
+            'exact_stage_two': True,
+            'exact_target': 'enterprise_pta_get_lnlikelihood_with_live_tempo2_timing_block',
+            'surrogate_role': 'stage_one_screen_only' if use_da else None,
+            'timing_params': timing_names,
+            'blocks': {
+                name: [timing_names[list(timing_idx).index(int(i))] for i in idx]
+                for name, idx in timing_blocks.items()
+            },
+            'proposal_scales': {
+                name: _timing_scale_for_block(sampler_cfg, name) for name in timing_blocks
+            },
+            'schedule': random_scan.report(),
+            'surrogate': None if timing_fast is None else timing_fast.report(),
+            'scope_note': (
+                'All selected scalar parameters are exposed by libstempo.pars() and evaluated by '
+                'the exact enterprise_extensions TEMPO2 timing signal, including JUMPn parameters '
+                'when the installed libstempo exposes them.'
+            ),
+        }
 
     scales = dict(sampler_cfg.get('scales', {}))
     defaults = {
@@ -220,7 +313,14 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
     for block, idx in pv.blocks().items():
         if block == 'timing' or len(idx) == 0:
             continue
-        sampler.add_mh_move(block, GaussianBlockProposal(idx, np.eye(len(idx)), scale=float(scales.get(block, scales.get('other', 0.02)))))
+        sampler.add_mh_move(
+            block,
+            GaussianBlockProposal(
+                idx,
+                np.eye(len(idx)),
+                scale=float(scales.get(block, scales.get('other', 0.02))),
+            ),
+        )
 
     metadata = dict(extra_metadata)
     metadata.update({
@@ -229,8 +329,20 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
         'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
         'initial_scales': proposal_scales(sampler),
         'active_white_noise': _active_white_noise_metadata(pv.names),
+        'timing_delayed_acceptance': timing_metadata,
+        'scientific_target': 'exact Enterprise/TEMPO2 posterior; no surrogate-only acceptance',
+        'tempo2_state_guard': (
+            base_target.guard_report() if hasattr(base_target, 'guard_report') else {'enabled': False}
+        ),
     })
-    return BuiltRun(model=model, pv=pv, target=target, sampler=sampler, timing_fast=timing_fast, metadata=metadata)
+    return BuiltRun(
+        model=model,
+        pv=pv,
+        target=target,
+        sampler=sampler,
+        timing_fast=timing_fast,
+        metadata=metadata,
+    )
 
 
 def _none_or_int(value):
@@ -254,6 +366,7 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
     from .enterprise.components import spec
     from .enterprise.model_builder import build_component_pulsar_pta
     from .parameters import parameter_vector_from_enterprise
+    from .timing_selection import resolve_timing_parameters
 
     data = config.get('data', {})
     model_cfg = config.get('model', {})
@@ -277,8 +390,6 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
         t2pulsar=t2p,
         loader_label='enterprise_reference_component_config',
     )
-    available = {str(p) for p in t2p.pars()}
-
     # Generic DR2/noisefile-aware frequency-bin support.  This means users do
     # not need a PTABlox code patch per pulsar: red/dm/chromatic Fourier-bin
     # counts can come from one combined JSON or from explicit config values.
@@ -310,11 +421,11 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
 
     specs = []
     nl = comps_cfg.get('nonlinear_timing', {})
+    timing_selection = None
     if nl.get('enabled', True):
-        requested = list(nl.get('params', model_cfg.get('timing_params', ['F0', 'F1'])))
-        tmparams = [p for p in requested if p in available]
-        if not tmparams:
-            raise ValueError(f'None of requested timing parameters are available: {requested}')
+        requested = nl.get('params', model_cfg.get('timing_params', ['F0', 'F1']))
+        timing_selection = resolve_timing_parameters(t2p, requested)
+        tmparams = list(timing_selection.selected)
         specs.append(spec('nonlinear_timing', tmparam_list=tmparams))
     else:
         tmparams = []
@@ -382,6 +493,7 @@ def build_component_config_run(config: dict[str, Any]) -> BuiltRun:
         'component_kinds': [c.kind for c in specs],
         'component_kwargs': [c.kwargs for c in specs],
         'timing_params': tmparams,
+        'timing_parameter_selection': None if timing_selection is None else timing_selection.report(),
         'default_param_names': sorted(default_params.keys()),
     }
     tm_report = _timing_manifold_config_report(config, tmparams)
@@ -507,16 +619,27 @@ def build_run(config: dict[str, Any]) -> BuiltRun:
     )
 
 
+def _named_proposals(sampler: BlockedMetropolisWithinGibbs):
+    for move_name, proposal, delayed, fast in sampler.moves:
+        sub = getattr(proposal, 'proposals', None)
+        if isinstance(sub, dict):
+            prefix = 'timing_da' if getattr(proposal, 'fast_loglike', None) is not None else 'timing_exact'
+            for sub_name, sub_proposal in sub.items():
+                yield f'{prefix}:{sub_name}', sub_proposal
+        else:
+            yield move_name, proposal
+
+
 def proposal_scales(sampler: BlockedMetropolisWithinGibbs) -> dict[str, float]:
     out: dict[str, float] = {}
-    for name, proposal, delayed, fast in sampler.moves:
+    for name, proposal in _named_proposals(sampler):
         if hasattr(proposal, 'scale'):
             out[name] = float(proposal.scale)
     return out
 
 
 def set_proposal_scale(sampler: BlockedMetropolisWithinGibbs, name: str, value: float) -> None:
-    for move_name, proposal, delayed, fast in sampler.moves:
+    for move_name, proposal in _named_proposals(sampler):
         if move_name == name and hasattr(proposal, 'scale'):
             proposal.scale = float(value)
 
@@ -531,7 +654,7 @@ def adapt_proposals_from_chain(sampler: BlockedMetropolisWithinGibbs, chain: np.
     target = float(adapt.get('target_acceptance', 0.30))
     min_scale = float(adapt.get('min_scale', 1e-6))
     max_scale = float(adapt.get('max_scale', 1.0))
-    for name, proposal, delayed, fast in sampler.moves:
+    for name, proposal in _named_proposals(sampler):
         if not hasattr(proposal, 'scale'):
             continue
         a = acc.get(name)
@@ -541,7 +664,6 @@ def adapt_proposals_from_chain(sampler: BlockedMetropolisWithinGibbs, chain: np.
             proposal.scale = max(min_scale, proposal.scale * 0.7)
         elif a > min(0.95, target * 2.2):
             proposal.scale = min(max_scale, proposal.scale * 1.25)
-        # Covariance adaptation: use warm-up empirical block covariance where possible.
         idx = getattr(proposal, 'idx', None)
         if idx is not None and len(idx) > 1 and chain.shape[0] >= int(adapt.get('window', 25)):
             arr = chain[:, np.asarray(idx, dtype=int)]
@@ -695,6 +817,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         'likelihood_calls': built.target.counts(),
         'acceptance_by_move': acc,
         'stage_counts': stage_counts(built.sampler.stats),
+        'stage_counts_by_move': stage_counts_by_move(built.sampler.stats),
         'da_efficiency': da_efficiency_report(stage_counts(built.sampler.stats)),
         'proposal_scales_final': scales,
         'tune_suggestions': tune_suggestions(acc, scales),
@@ -703,6 +826,11 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         'chain_file': str(outdir / 'chain.npz'),
         'csv_file': str(outdir / 'chain.csv') if write_csv else None,
         'checkpoint_latest': str(outdir / 'checkpoints' / 'checkpoint_latest.npz'),
+        'tempo2_state_guard_final': (
+            built.target.target.guard_report()
+            if hasattr(getattr(built.target, 'target', None), 'guard_report')
+            else {'enabled': False}
+        ),
     }
     write_json(outdir / 'diagnostics.json', diagnostics)
     write_json(outdir / 'posterior_summary.json', {'burn': burn, 'posterior': posterior})

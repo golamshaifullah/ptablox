@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ptablox"
+version = "0.13.0"
+description = "Exact delayed-acceptance blocked MCMC for nonlinear pulsar timing and PTA noise inference"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "PTABlox contributors"}]
+dependencies = ["numpy", "scipy", "matplotlib", "tqdm"]
+
+[project.optional-dependencies]
+enterprise = ["enterprise-pulsar", "enterprise-extensions", "libstempo"]
+dev = ["pytest"]
+
+[project.scripts]
+ptablox = "ptablox.cli:main"
+ptablox-run = "ptablox.cli:run_config"
+ptablox-make-config = "ptablox.cli:make_config"
+ptablox-doctor = "ptablox.cli:doctor"
+ptablox-validate = "ptablox.cli:validate_config"
+ptablox-summarize = "ptablox.cli:summarize_run"
+ptablox-exact-da-upgrade-config = "ptablox.exact_da_cli:upgrade_config_cmd"
+ptablox-exact-da-inspect = "ptablox.exact_da_cli:inspect_timing_cmd"
+
+[tool.setuptools.packages.find]
+include = ["ptablox*"]

@@ -22,6 +22,7 @@ class MoveResult:
     state: ChainState
     accepted: bool
     stage: str
+    move_name: str | None = None
 
 @dataclass
 class MoveStats:
@@ -69,7 +70,8 @@ class BlockedMetropolisWithinGibbs:
                 result = delayed_acceptance_step(state, proposal, self.loglike, fast, self.logprior, self.rng)
             else:
                 result = metropolis_step(state, proposal, self.loglike, self.logprior, self.rng)
-            self.stats.append(MoveStats(iteration, name, result.accepted, result.stage))
+            stat_name = result.move_name if result.move_name is not None else name
+            self.stats.append(MoveStats(iteration, stat_name, result.accepted, result.stage))
             state = result.state
         return state
 

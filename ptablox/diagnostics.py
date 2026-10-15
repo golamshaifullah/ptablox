@@ -17,6 +17,13 @@ def stage_counts(stats) -> dict[str, int]:
     return dict(out)
 
 
+def stage_counts_by_move(stats) -> dict[str, dict[str, int]]:
+    out = defaultdict(lambda: defaultdict(int))
+    for s in stats:
+        out[str(s.name)][str(s.stage)] += 1
+    return {name: dict(counts) for name, counts in out.items()}
+
+
 def da_efficiency_report(stage_counts_dict: dict[str, int] | None) -> dict[str, float | int | None]:
     stage_counts_dict = {} if stage_counts_dict is None else dict(stage_counts_dict)
     stage1 = int(stage_counts_dict.get("stage1", 0) or 0)

@@ -942,7 +942,7 @@ def make_config(argv: list[str] | None = None) -> None:
     ap.add_argument("--red", default=None, help="Override red-noise Fourier bins; use 'none' to disable")
     ap.add_argument("--dm", default=None, help="Override DM-GP Fourier bins; use 'none' to disable")
     ap.add_argument("--chrom", default=None, help="Override chromatic/scattering Fourier bins; use 'none' to disable")
-    ap.add_argument("--timing-params", nargs="+", default=["F0", "F1"], help="Nonlinear timing params to sample")
+    ap.add_argument("--timing-params", nargs="+", default=["F0", "F1"], help="Nonlinear timing params, or one automatic mode: all-fit, all-set, all-with-error")
     ap.add_argument("--niter", type=int, default=10000)
     ap.add_argument("--burn", type=int, default=2000)
     ap.add_argument("--checkpoint-interval", type=int, default=500)

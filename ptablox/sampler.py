@@ -62,6 +62,8 @@ class BlockedMetropolisWithinGibbs:
         from .kernels.delayed_acceptance import delayed_acceptance_step
 
         for name, proposal, delayed, fast in self.moves:
+            if hasattr(proposal, "set_iteration"):
+                proposal.set_iteration(iteration)
             if delayed is None:
                 result = proposal.update(state, self.loglike, self.logprior, self.rng)
             elif delayed:

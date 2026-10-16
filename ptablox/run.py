@@ -218,7 +218,11 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
     rng = np.random.default_rng(int(run_cfg.get('seed', 314159)))
     sampler = BlockedMetropolisWithinGibbs(target.loglike, target.logprior, rng=rng)
 
+    hybrid_cfg = sampler_cfg.get('hybrid', {}) or {}
+    use_hybrid = bool(isinstance(hybrid_cfg, dict) and hybrid_cfg.get('enabled', False))
     timing_idx = pv.blocks().get('timing', np.asarray([], dtype=int))
+    timing_blocks: dict[str, np.ndarray] = {}
+    use_da = False
     timing_fast = None
     timing_metadata: dict[str, Any] = {
         'enabled': False,
@@ -273,7 +277,8 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
             fast_loglike=timing_fast if use_da else None,
             weights=weights_cfg or None,
         )
-        sampler.add_custom_move('timing_random_scan', random_scan)
+        if not use_hybrid:
+            sampler.add_custom_move('timing_random_scan', random_scan)
         timing_metadata = {
             'enabled': bool(use_da),
             'exact_stage_two': True,
@@ -310,17 +315,60 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
     }
     for k, v in defaults.items():
         scales.setdefault(k, v)
-    for block, idx in pv.blocks().items():
-        if block == 'timing' or len(idx) == 0:
-            continue
-        sampler.add_mh_move(
-            block,
-            GaussianBlockProposal(
-                idx,
-                np.eye(len(idx)),
-                scale=float(scales.get(block, scales.get('other', 0.02))),
-            ),
+    hybrid_metadata = None
+    if use_hybrid:
+        from .hybrid_blocks import build_hybrid_blocks
+        from .proposals.hybrid import HybridBlockProposal
+        from .kernels.hybrid import HybridRandomScanMove
+        block_specs, delayed_blocks, block_weights = build_hybrid_blocks(
+            pv.names, pv.blocks(), timing_names, timing_blocks, hybrid_cfg
         )
+        adapt_cfg = sampler_cfg.get('adapt', {}) or {}
+        mix = hybrid_cfg.get('proposal_mixture', {}) or {}
+        proposals = {}
+        for block_name, idx in block_specs.items():
+            family = block_name.split(':', 1)[0]
+            if block_name.startswith('timing:'):
+                base = block_name.split(':', 1)[1]
+                initial_scale = _timing_scale_for_block(sampler_cfg, base)
+                target_acc = float(hybrid_cfg.get('targets', {}).get('timing', 0.35))
+            elif block_name.startswith('white:'):
+                initial_scale = float(scales.get('white', 0.05)); target_acc = float(hybrid_cfg.get('targets', {}).get('white', 0.35))
+            elif block_name.startswith('ecorr:'):
+                initial_scale = float(scales.get('ecorr', 0.05)); target_acc = float(hybrid_cfg.get('targets', {}).get('ecorr', 0.40))
+            elif 'red' in block_name:
+                initial_scale = float(scales.get('red', 0.1)); target_acc = float(hybrid_cfg.get('targets', {}).get('red', 0.35))
+            else:
+                initial_scale = float(scales.get('other', 0.05)); target_acc = float(hybrid_cfg.get('targets', {}).get('other', 0.30))
+            proposals[block_name] = HybridBlockProposal(
+                idx=np.asarray(idx, dtype=int), name=block_name, scale=initial_scale,
+                weights=mix or {'adaptive': 0.45, 'scam': 0.25, 'fixed': 0.15, 'de': 0.15},
+                warmup=int(adapt_cfg.get('warmup', 0)) if adapt_cfg.get('enabled', False) else 0,
+                target_acceptance=target_acc,
+                adapt_interval=int(adapt_cfg.get('interval', adapt_cfg.get('window', 100))),
+                window=int(adapt_cfg.get('window', 1000)),
+                min_scale=float(adapt_cfg.get('min_scale', 1e-6)),
+                max_scale=float(adapt_cfg.get('max_scale', 10.0)),
+                shrink=float(adapt_cfg.get('covariance_shrinkage', 0.15)),
+            )
+        hybrid_move = HybridRandomScanMove(
+            proposals=proposals, delayed_blocks=delayed_blocks if use_da else set(),
+            fast_loglike=timing_fast if use_da else None, weights=block_weights,
+        )
+        sampler.add_custom_move('hybrid_random_scan', hybrid_move)
+        hybrid_metadata = hybrid_move.report()
+    else:
+        for block, idx in pv.blocks().items():
+            if block == 'timing' or len(idx) == 0:
+                continue
+            sampler.add_mh_move(
+                block,
+                GaussianBlockProposal(
+                    idx,
+                    np.eye(len(idx)),
+                    scale=float(scales.get(block, scales.get('other', 0.02))),
+                ),
+            )
 
     metadata = dict(extra_metadata)
     metadata.update({
@@ -330,6 +378,7 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
         'initial_scales': proposal_scales(sampler),
         'active_white_noise': _active_white_noise_metadata(pv.names),
         'timing_delayed_acceptance': timing_metadata,
+        'hybrid_sampler': hybrid_metadata,
         'scientific_target': 'exact Enterprise/TEMPO2 posterior; no surrogate-only acceptance',
         'tempo2_state_guard': (
             base_target.guard_report() if hasattr(base_target, 'guard_report') else {'enabled': False}
@@ -623,9 +672,13 @@ def _named_proposals(sampler: BlockedMetropolisWithinGibbs):
     for move_name, proposal, delayed, fast in sampler.moves:
         sub = getattr(proposal, 'proposals', None)
         if isinstance(sub, dict):
-            prefix = 'timing_da' if getattr(proposal, 'fast_loglike', None) is not None else 'timing_exact'
-            for sub_name, sub_proposal in sub.items():
-                yield f'{prefix}:{sub_name}', sub_proposal
+            if proposal.__class__.__name__ == 'HybridRandomScanMove':
+                for sub_name, sub_proposal in sub.items():
+                    yield f'hybrid:{sub_name}', sub_proposal
+            else:
+                prefix = 'timing_da' if getattr(proposal, 'fast_loglike', None) is not None else 'timing_exact'
+                for sub_name, sub_proposal in sub.items():
+                    yield f'{prefix}:{sub_name}', sub_proposal
         else:
             yield move_name, proposal
 
@@ -655,6 +708,8 @@ def adapt_proposals_from_chain(sampler: BlockedMetropolisWithinGibbs, chain: np.
     min_scale = float(adapt.get('min_scale', 1e-6))
     max_scale = float(adapt.get('max_scale', 1.0))
     for name, proposal in _named_proposals(sampler):
+        if proposal.__class__.__name__ == 'HybridBlockProposal':
+            continue
         if not hasattr(proposal, 'scale'):
             continue
         a = acc.get(name)
@@ -683,6 +738,7 @@ def save_checkpoint(outdir: Path, chain: np.ndarray, logpost: np.ndarray, names:
         'config': np.array(json.dumps(config, default=str), dtype=object),
         'metadata': np.array(json.dumps(metadata, default=str), dtype=object),
         'proposal_scales': np.array(json.dumps(proposal_scales(sampler)), dtype=object),
+        'sampler_state': np.array(json.dumps({name: move.state_dict() for name, move, delayed, fast in sampler.moves if hasattr(move, 'state_dict')}, default=str), dtype=object),
     }
     latest = ckpt_dir / 'checkpoint_latest.npz'
     tmp = latest.with_suffix('.npz.tmp')
@@ -720,6 +776,13 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         completed = int(ck.get('completed', np.array(prev_chain.shape[0] - 1)))
         try:
             built.sampler.rng.bit_generator.state = json.loads(str(ck['rng_state'].item()))
+        except Exception:
+            pass
+        try:
+            saved_sampler_state = json.loads(str(ck['sampler_state'].item()))
+            for move_name, move, delayed, fast in built.sampler.moves:
+                if move_name in saved_sampler_state and hasattr(move, 'load_state_dict'):
+                    move.load_state_dict(saved_sampler_state[move_name])
         except Exception:
             pass
         chain = prev_chain

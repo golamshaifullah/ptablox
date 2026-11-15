@@ -52,9 +52,36 @@ class HybridRandomScanMove:
         }
 
     def state_dict(self):
-        return {"blocks": {n: p.state_dict() for n, p in self.proposals.items() if hasattr(p, "state_dict")}}
+        return {
+            "iteration": int(self.iteration),
+            "names": list(self.names),
+            "probabilities": self.probabilities.tolist(),
+            "blocks": {
+                n: p.state_dict()
+                for n, p in self.proposals.items()
+                if hasattr(p, "state_dict")
+            },
+        }
 
     def load_state_dict(self, state):
-        for n, payload in (state.get("blocks", {}) if isinstance(state, dict) else {}).items():
+        if not isinstance(state, dict):
+            return
+        saved_names = tuple(state.get("names", self.names))
+        if saved_names != self.names:
+            raise ValueError(
+                "checkpoint hybrid block ordering does not match the current model: "
+                f"saved={saved_names!r}, current={self.names!r}"
+            )
+        saved_probabilities = np.asarray(
+            state.get("probabilities", self.probabilities), dtype=float
+        )
+        if saved_probabilities.shape != self.probabilities.shape or not np.array_equal(
+            saved_probabilities, self.probabilities
+        ):
+            raise ValueError(
+                "checkpoint hybrid scheduling probabilities do not match the current config"
+            )
+        self.iteration = int(state.get("iteration", self.iteration))
+        for n, payload in state.get("blocks", {}).items():
             if n in self.proposals and hasattr(self.proposals[n], "load_state_dict"):
                 self.proposals[n].load_state_dict(payload)

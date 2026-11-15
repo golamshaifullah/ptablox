@@ -739,6 +739,8 @@ def save_checkpoint(outdir: Path, chain: np.ndarray, logpost: np.ndarray, names:
         'metadata': np.array(json.dumps(metadata, default=str), dtype=object),
         'proposal_scales': np.array(json.dumps(proposal_scales(sampler)), dtype=object),
         'sampler_state': np.array(json.dumps({name: move.state_dict() for name, move, delayed, fast in sampler.moves if hasattr(move, 'state_dict')}, default=str), dtype=object),
+        'checkpoint_schema_version': np.array(2),
+        'ptablox_version': np.array(__import__('ptablox').__version__, dtype=object),
     }
     latest = ckpt_dir / 'checkpoint_latest.npz'
     tmp = latest.with_suffix('.npz.tmp')
@@ -774,17 +776,19 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         prev_logpost = np.asarray(ck['logpost'], dtype=float)
         x0 = prev_chain[-1].copy()
         completed = int(ck.get('completed', np.array(prev_chain.shape[0] - 1)))
-        try:
-            built.sampler.rng.bit_generator.state = json.loads(str(ck['rng_state'].item()))
-        except Exception:
-            pass
-        try:
-            saved_sampler_state = json.loads(str(ck['sampler_state'].item()))
-            for move_name, move, delayed, fast in built.sampler.moves:
-                if move_name in saved_sampler_state and hasattr(move, 'load_state_dict'):
-                    move.load_state_dict(saved_sampler_state[move_name])
-        except Exception:
-            pass
+        if 'rng_state' in ck:
+            try:
+                built.sampler.rng.bit_generator.state = json.loads(str(ck['rng_state'].item()))
+            except Exception as exc:
+                raise RuntimeError(f"failed to restore checkpoint RNG state: {exc}") from exc
+        if 'sampler_state' in ck:
+            try:
+                saved_sampler_state = json.loads(str(ck['sampler_state'].item()))
+                for move_name, move, delayed, fast in built.sampler.moves:
+                    if move_name in saved_sampler_state and hasattr(move, 'load_state_dict'):
+                        move.load_state_dict(saved_sampler_state[move_name])
+            except Exception as exc:
+                raise RuntimeError(f"failed to restore checkpoint sampler state: {exc}") from exc
         chain = prev_chain
         logpost = prev_logpost
         if extra_niter is not None:

@@ -124,6 +124,57 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
         assert np.array_equal(logp_full, logp_join)
         return {"niter": 20, "chain_identical": True, "logpost_identical": True}
 
+    def hybrid_resume_equivalence_check():
+        from .kernels.hybrid import HybridRandomScanMove
+        from .proposals.hybrid import HybridBlockProposal
+
+        def build(seed: int):
+            sampler = BlockedMetropolisWithinGibbs(
+                _finite_normal_loglike,
+                _finite_box_logprior,
+                rng=np.random.default_rng(seed),
+            )
+            proposals = {
+                "pair": HybridBlockProposal(
+                    np.array([0, 1]),
+                    "pair",
+                    scale=0.25,
+                    warmup=30,
+                    adapt_interval=5,
+                    window=20,
+                    weights={"adaptive": 0.5, "scam": 0.3, "fixed": 0.2, "de": 0.0},
+                )
+            }
+            sampler.add_custom_move(
+                "hybrid",
+                HybridRandomScanMove(proposals, delayed_blocks=set()),
+            )
+            return sampler
+
+        x0 = np.array([0.1, -0.2])
+        full = build(77)
+        chain_full, logp_full, _ = full.run(x0, 60)
+
+        part1 = build(77)
+        c1, lp1, _ = part1.run(x0, 30)
+        rng_state = json.loads(json.dumps(part1.rng.bit_generator.state))
+        sampler_state = json.loads(json.dumps(part1.moves[0][1].state_dict()))
+
+        part2 = build(999)
+        part2.rng.bit_generator.state = rng_state
+        part2.moves[0][1].load_state_dict(sampler_state)
+        c2, lp2, _ = part2.run(c1[-1], 30, start_iter=30)
+
+        chain_join = np.vstack([c1, c2[1:]])
+        logp_join = np.concatenate([lp1, lp2[1:]])
+        assert np.array_equal(chain_full, chain_join)
+        assert np.array_equal(logp_full, logp_join)
+        return {
+            "niter": 60,
+            "chain_identical": True,
+            "logpost_identical": True,
+        }
+
     def synthetic_io_check():
         return _synthetic_run_dir(root / "synthetic_run")
 
@@ -159,6 +210,7 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
     checks.append(_check("sampler_finite", sampler_finite_check))
     checks.append(_check("delayed_acceptance_cache_integrity", da_cache_check))
     checks.append(_check("deterministic_resume_equivalence", resume_equivalence_check))
+    checks.append(_check("hybrid_resume_equivalence", hybrid_resume_equivalence_check))
     checks.append(_check("synthetic_run_directory_io", synthetic_io_check))
     checks.append(_check("timing_manifold_no_fit", timing_manifold_check))
 

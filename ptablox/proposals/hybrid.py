@@ -142,19 +142,48 @@ class HybridBlockProposal:
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "scale": float(self.scale), "cov": self.cov.tolist(),
-            "n_proposed": int(self.n_proposed), "n_accepted": int(self.n_accepted),
+            "scale": float(self.scale),
+            "cov": self.cov.tolist(),
+            "n_proposed": int(self.n_proposed),
+            "n_accepted": int(self.n_accepted),
             "states": [x.tolist() for x in self._states],
             "history": [x.tolist() for x in self._history],
-            "recent_accept": list(self._recent_accept), "frozen": bool(self.frozen),
+            "recent_accept": list(self._recent_accept),
+            "frozen": bool(self.frozen),
+            "iteration": int(getattr(self, "iteration", 0)),
+            "last_kernel": str(self.last_kernel),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.scale = float(state.get("scale", self.scale))
-        self.cov = _regularize_cov(np.asarray(state.get("cov", self.cov)), self.idx.size, self.ridge, self.shrink)
-        self.n_proposed = int(state.get("n_proposed", 0)); self.n_accepted = int(state.get("n_accepted", 0))
-        self._states.clear(); self._history.clear(); self._recent_accept.clear()
-        for x in state.get("states", []): self._states.append(np.asarray(x, dtype=float))
-        for x in state.get("history", []): self._history.append(np.asarray(x, dtype=float))
-        for x in state.get("recent_accept", []): self._recent_accept.append(bool(x))
+
+        # A checkpoint covariance is already the regularized covariance used by
+        # the running proposal. Re-regularizing it here changes the transition
+        # kernel after resume and breaks deterministic continuation. Restore it
+        # byte-for-byte (after basic validation) instead.
+        saved_cov = np.asarray(state.get("cov", self.cov), dtype=float)
+        if saved_cov.shape != (self.idx.size, self.idx.size):
+            raise ValueError(
+                f"checkpoint covariance shape {saved_cov.shape} does not match "
+                f"block dimension {self.idx.size} for {self.name!r}"
+            )
+        if not np.all(np.isfinite(saved_cov)):
+            raise ValueError(f"checkpoint covariance is non-finite for {self.name!r}")
+        if not np.allclose(saved_cov, saved_cov.T, rtol=0.0, atol=1e-14):
+            raise ValueError(f"checkpoint covariance is not symmetric for {self.name!r}")
+        self.cov = saved_cov.copy()
+
+        self.n_proposed = int(state.get("n_proposed", 0))
+        self.n_accepted = int(state.get("n_accepted", 0))
+        self._states.clear()
+        self._history.clear()
+        self._recent_accept.clear()
+        for x in state.get("states", []):
+            self._states.append(np.asarray(x, dtype=float))
+        for x in state.get("history", []):
+            self._history.append(np.asarray(x, dtype=float))
+        for x in state.get("recent_accept", []):
+            self._recent_accept.append(bool(x))
         self.frozen = bool(state.get("frozen", self.frozen))
+        self.iteration = int(state.get("iteration", getattr(self, "iteration", 0)))
+        self.last_kernel = str(state.get("last_kernel", self.last_kernel))

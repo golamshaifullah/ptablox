@@ -24,9 +24,14 @@ def _regularize_cov(cov: Array, dim: int, ridge: float = 1e-8, shrink: float = 0
 class HybridBlockProposal:
     """Symmetric proposal mixture for one block.
 
-    Mixture components: adaptive Gaussian, covariance eigendirection (SCAM-like),
-    fixed Gaussian fallback, and differential evolution from block history.
-    Adaptation is warm-up only and uses a bounded recent-state window.
+    The initial ``scale`` is an absolute fallback step while the covariance is
+    unknown. Once a recent-state empirical covariance is available, adaptive
+    and SCAM kernels switch to dimensionless covariance multipliers. This avoids
+    multiplying an empirical posterior covariance by the very small absolute
+    initialization scale, which previously double-shrank learned proposals.
+
+    Adaptation is warm-up only. Adaptive and SCAM multipliers are tuned
+    separately; the fixed Gaussian remains a non-adaptive local fallback.
     """
     idx: Array
     name: str
@@ -44,6 +49,8 @@ class HybridBlockProposal:
     ridge: float = 1e-8
     shrink: float = 0.15
     de_gamma: float | None = None
+    fixed_scale: float | None = None
+    scam_scale: float | None = None
 
     symmetric: bool = True
 
@@ -51,19 +58,33 @@ class HybridBlockProposal:
         self.idx = np.asarray(self.idx, dtype=int)
         if self.idx.size == 0:
             raise ValueError("HybridBlockProposal requires at least one index")
+        self.scale = float(self.scale)
+        self._initial_scale = float(self.scale)
+        self.fixed_scale = float(
+            max(self.min_scale, 0.5 * self._initial_scale)
+            if self.fixed_scale is None else self.fixed_scale
+        )
+        self.scam_scale = float(self.scale if self.scam_scale is None else self.scam_scale)
         self.cov = _regularize_cov(
             np.eye(self.idx.size) if self.init_cov is None else self.init_cov,
             self.idx.size, self.ridge, self.shrink,
         )
+        self.cov_ready = self.init_cov is not None
+
         keys = ("adaptive", "scam", "fixed", "de")
         vals = np.asarray([float(self.weights.get(k, 0.0)) for k in keys])
         if np.any(vals < 0) or vals.sum() <= 0:
             raise ValueError("proposal mixture weights must be non-negative and non-zero")
         self._kernel_names = keys
         self._kernel_probs = vals / vals.sum()
+
         self._states = deque(maxlen=max(20, int(self.window)))
         self._history = deque(maxlen=max(100, int(self.window) * 2))
-        self._recent_accept = deque(maxlen=max(20, int(self.adapt_interval)))
+        recent_len = max(20, int(self.adapt_interval) * 2)
+        self._recent_accept = {
+            key: deque(maxlen=recent_len) for key in self._kernel_names
+        }
+        self._adapt_updates = {"adaptive": 0, "scam": 0}
         self.n_proposed = 0
         self.n_accepted = 0
         self.last_kernel = "adaptive"
@@ -84,9 +105,12 @@ class HybridBlockProposal:
         if kernel == "scam":
             vals, vecs = np.linalg.eigh(self.cov)
             j = int(rng.integers(self.idx.size))
-            step = vecs[:, j] * rng.normal(0.0, self.scale * np.sqrt(max(vals[j], self.ridge)))
+            step = vecs[:, j] * rng.normal(
+                0.0,
+                self.scam_scale * np.sqrt(max(vals[j], self.ridge)),
+            )
         elif kernel == "fixed":
-            step = self._gaussian(rng, np.eye(self.idx.size), max(self.scale * 0.25, self.min_scale))
+            step = self._gaussian(rng, np.eye(self.idx.size), self.fixed_scale)
         elif kernel == "de" and len(self._history) >= 4:
             a, b = rng.choice(len(self._history), size=2, replace=False)
             gamma = self.de_gamma
@@ -100,11 +124,29 @@ class HybridBlockProposal:
         self.n_proposed += 1
         return y
 
+    def _adapt_multiplier(self, attr: str, kernel: str, target: float) -> None:
+        recent = self._recent_accept[kernel]
+        if len(recent) < 10:
+            return
+        count = int(self._adapt_updates[kernel]) + 1
+        # Strong enough to recover from poor absolute initialization during a
+        # short random-scan warm-up, while still diminishing with updates.
+        eta = min(0.25, max(0.02, count ** -0.6))
+        acc = float(np.mean(recent))
+        current = float(getattr(self, attr))
+        updated = float(np.clip(
+            np.exp(np.log(max(current, self.min_scale)) + eta * (acc - target)),
+            self.min_scale,
+            self.max_scale,
+        ))
+        setattr(self, attr, updated)
+        self._adapt_updates[kernel] = count
+
     def observe(self, x: Array, accepted: bool) -> None:
         block = np.asarray(x, dtype=float)[self.idx].copy()
         self._states.append(block)
         self._history.append(block)
-        self._recent_accept.append(bool(accepted))
+        self._recent_accept[self.last_kernel].append(bool(accepted))
         self.n_accepted += int(bool(accepted))
         if self.frozen or self.warmup <= 0:
             return
@@ -114,16 +156,31 @@ class HybridBlockProposal:
             return
         if self.n_proposed % max(1, self.adapt_interval) != 0:
             return
+
         if len(self._states) >= max(20, 5 * self.idx.size):
             arr = np.vstack(self._states)
-            self.cov = _regularize_cov(np.cov(arr, rowvar=False), self.idx.size, self.ridge, self.shrink)
-        if self._recent_accept:
-            acc = float(np.mean(self._recent_accept))
-            eta = min(0.05, max(0.005, self.n_proposed ** -0.6))
-            self.scale = float(np.clip(
-                np.exp(np.log(max(self.scale, self.min_scale)) + eta * (acc - self.target_acceptance)),
-                self.min_scale, self.max_scale,
-            ))
+            self.cov = _regularize_cov(
+                np.cov(arr, rowvar=False),
+                self.idx.size,
+                self.ridge,
+                self.shrink,
+            )
+            if not self.cov_ready:
+                # Standard random-walk multipliers once the covariance carries
+                # the parameter units. The previous absolute scale must not be
+                # applied on top of the empirical covariance.
+                self.scale = float(np.clip(
+                    2.38 / np.sqrt(float(self.idx.size)),
+                    self.min_scale,
+                    self.max_scale,
+                ))
+                self.scam_scale = float(np.clip(2.38, self.min_scale, self.max_scale))
+                self.cov_ready = True
+
+        if self.cov_ready:
+            adaptive_target = 0.44 if self.idx.size == 1 else self.target_acceptance
+            self._adapt_multiplier("scale", "adaptive", adaptive_target)
+            self._adapt_multiplier("scam_scale", "scam", 0.44)
 
     def report(self) -> dict[str, Any]:
         return {
@@ -131,10 +188,14 @@ class HybridBlockProposal:
             "indices": self.idx.tolist(),
             "dimension": int(self.idx.size),
             "scale": float(self.scale),
+            "scam_scale": float(self.scam_scale),
+            "fixed_scale": float(self.fixed_scale),
+            "covariance_ready": bool(self.cov_ready),
             "covariance": self.cov.tolist(),
             "n_proposed": int(self.n_proposed),
             "n_accepted": int(self.n_accepted),
             "acceptance": float(self.n_accepted / self.n_proposed) if self.n_proposed else None,
+            "adapt_updates": {k: int(v) for k, v in self._adapt_updates.items()},
             "last_kernel": self.last_kernel,
             "frozen": bool(self.frozen),
             "mixture": {k: float(p) for k, p in zip(self._kernel_names, self._kernel_probs)},
@@ -143,12 +204,19 @@ class HybridBlockProposal:
     def state_dict(self) -> dict[str, Any]:
         return {
             "scale": float(self.scale),
+            "scam_scale": float(self.scam_scale),
+            "fixed_scale": float(self.fixed_scale),
+            "initial_scale": float(self._initial_scale),
+            "cov_ready": bool(self.cov_ready),
             "cov": self.cov.tolist(),
             "n_proposed": int(self.n_proposed),
             "n_accepted": int(self.n_accepted),
             "states": [x.tolist() for x in self._states],
             "history": [x.tolist() for x in self._history],
-            "recent_accept": list(self._recent_accept),
+            "recent_accept": {
+                key: list(values) for key, values in self._recent_accept.items()
+            },
+            "adapt_updates": {k: int(v) for k, v in self._adapt_updates.items()},
             "frozen": bool(self.frozen),
             "iteration": int(getattr(self, "iteration", 0)),
             "last_kernel": str(self.last_kernel),
@@ -156,11 +224,14 @@ class HybridBlockProposal:
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.scale = float(state.get("scale", self.scale))
+        self.scam_scale = float(state.get("scam_scale", self.scam_scale))
+        self.fixed_scale = float(state.get("fixed_scale", self.fixed_scale))
+        self._initial_scale = float(state.get("initial_scale", self._initial_scale))
+        self.cov_ready = bool(state.get("cov_ready", self.cov_ready))
 
         # A checkpoint covariance is already the regularized covariance used by
-        # the running proposal. Re-regularizing it here changes the transition
-        # kernel after resume and breaks deterministic continuation. Restore it
-        # byte-for-byte (after basic validation) instead.
+        # the running proposal. Re-regularizing it changes the transition kernel
+        # after resume and breaks deterministic continuation.
         saved_cov = np.asarray(state.get("cov", self.cov), dtype=float)
         if saved_cov.shape != (self.idx.size, self.idx.size):
             raise ValueError(
@@ -177,13 +248,27 @@ class HybridBlockProposal:
         self.n_accepted = int(state.get("n_accepted", 0))
         self._states.clear()
         self._history.clear()
-        self._recent_accept.clear()
+        for values in self._recent_accept.values():
+            values.clear()
         for x in state.get("states", []):
             self._states.append(np.asarray(x, dtype=float))
         for x in state.get("history", []):
             self._history.append(np.asarray(x, dtype=float))
-        for x in state.get("recent_accept", []):
-            self._recent_accept.append(bool(x))
+
+        recent = state.get("recent_accept", {})
+        # Backward-compatible load of the old single recent-acceptance list.
+        if isinstance(recent, list):
+            for value in recent:
+                self._recent_accept["adaptive"].append(bool(value))
+        elif isinstance(recent, dict):
+            for key, values in recent.items():
+                if key in self._recent_accept:
+                    for value in values:
+                        self._recent_accept[key].append(bool(value))
+
+        updates = state.get("adapt_updates", {})
+        for key in self._adapt_updates:
+            self._adapt_updates[key] = int(updates.get(key, 0))
         self.frozen = bool(state.get("frozen", self.frozen))
         self.iteration = int(state.get("iteration", getattr(self, "iteration", 0)))
         self.last_kernel = str(state.get("last_kernel", self.last_kernel))

@@ -175,6 +175,35 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
             "logpost_identical": True,
         }
 
+    def hybrid_adaptation_scale_check():
+        from .proposals.hybrid import HybridBlockProposal
+
+        rng = np.random.default_rng(12345)
+        proposal = HybridBlockProposal(
+            np.array([0, 1]),
+            "adaptation_test",
+            scale=0.1,
+            warmup=500,
+            adapt_interval=20,
+            window=100,
+            weights={"adaptive": 1.0, "scam": 0.0, "fixed": 0.0, "de": 0.0},
+        )
+        x = np.zeros(2)
+        for iteration in range(1, 121):
+            proposal.set_iteration(iteration)
+            proposal.draw(x, rng)
+            # Feed a stable unit-scale cloud and deliberately high acceptance.
+            x = rng.normal(size=2)
+            proposal.observe(x, True)
+        assert proposal.cov_ready
+        assert proposal.scale > 1.0
+        report = proposal.report()
+        return {
+            "covariance_ready": report["covariance_ready"],
+            "adaptive_scale": report["scale"],
+            "adapt_updates": report["adapt_updates"],
+        }
+
     def synthetic_io_check():
         return _synthetic_run_dir(root / "synthetic_run")
 
@@ -211,6 +240,7 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
     checks.append(_check("delayed_acceptance_cache_integrity", da_cache_check))
     checks.append(_check("deterministic_resume_equivalence", resume_equivalence_check))
     checks.append(_check("hybrid_resume_equivalence", hybrid_resume_equivalence_check))
+    checks.append(_check("hybrid_adaptation_scale", hybrid_adaptation_scale_check))
     checks.append(_check("synthetic_run_directory_io", synthetic_io_check))
     checks.append(_check("timing_manifold_no_fit", timing_manifold_check))
 

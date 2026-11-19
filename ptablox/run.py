@@ -691,6 +691,17 @@ def proposal_scales(sampler: BlockedMetropolisWithinGibbs) -> dict[str, float]:
     return out
 
 
+def proposal_reports(sampler: BlockedMetropolisWithinGibbs) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for name, proposal in _named_proposals(sampler):
+        report = getattr(proposal, 'report', None)
+        if callable(report):
+            value = report()
+            if isinstance(value, dict):
+                out[name] = value
+    return out
+
+
 def set_proposal_scale(sampler: BlockedMetropolisWithinGibbs, name: str, value: float) -> None:
     for move_name, proposal in _named_proposals(sampler):
         if move_name == name and hasattr(proposal, 'scale'):
@@ -887,6 +898,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
         'stage_counts_by_move': stage_counts_by_move(built.sampler.stats),
         'da_efficiency': da_efficiency_report(stage_counts(built.sampler.stats)),
         'proposal_scales_final': scales,
+        'proposal_reports_final': proposal_reports(built.sampler),
         'tune_suggestions': tune_suggestions(acc, scales),
         'summary': summary,
         'metadata': built.metadata,

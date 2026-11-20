@@ -28,10 +28,26 @@ def read_json(path: str | Path) -> Any:
     return json.loads(Path(path).read_text())
 
 
-def write_chain_npz(path: str | Path, chain: np.ndarray, logpost: np.ndarray, names: list[str], **metadata: Any) -> None:
+def write_chain_npz(
+    path: str | Path,
+    chain: np.ndarray,
+    logpost: np.ndarray,
+    names: list[str],
+    *,
+    raw_names: list[str] | None = None,
+    **metadata: Any,
+) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, chain=chain, logpost=logpost, names=np.array(names, dtype=object), metadata=np.array(json.dumps(metadata, default=str), dtype=object))
+    payload = {
+        'chain': chain,
+        'logpost': logpost,
+        'names': np.array(names, dtype=object),
+        'metadata': np.array(json.dumps(metadata, default=str), dtype=object),
+    }
+    if raw_names is not None:
+        payload['raw_names'] = np.array(raw_names, dtype=object)
+    np.savez(path, **payload)
 
 
 def write_chain_csv(path: str | Path, chain: np.ndarray, logpost: np.ndarray, names: list[str]) -> None:

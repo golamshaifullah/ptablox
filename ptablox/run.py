@@ -325,9 +325,11 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
         )
         adapt_cfg = sampler_cfg.get('adapt', {}) or {}
         mix = hybrid_cfg.get('proposal_mixture', {}) or {}
+        overrides = hybrid_cfg.get('block_overrides', {}) or {}
+        if not isinstance(overrides, dict):
+            raise ValueError('sampler.hybrid.block_overrides must be a mapping')
         proposals = {}
         for block_name, idx in block_specs.items():
-            family = block_name.split(':', 1)[0]
             if block_name.startswith('timing:'):
                 base = block_name.split(':', 1)[1]
                 initial_scale = _timing_scale_for_block(sampler_cfg, base)
@@ -340,16 +342,27 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
                 initial_scale = float(scales.get('red', 0.1)); target_acc = float(hybrid_cfg.get('targets', {}).get('red', 0.35))
             else:
                 initial_scale = float(scales.get('other', 0.05)); target_acc = float(hybrid_cfg.get('targets', {}).get('other', 0.30))
+            override = overrides.get(block_name, {}) or {}
+            if not isinstance(override, dict):
+                raise ValueError(f'sampler.hybrid.block_overrides[{block_name!r}] must be a mapping')
+            block_mix = override.get('proposal_mixture', mix) or {}
+            initial_scale = float(override.get('initial_scale', initial_scale))
+            target_acc = float(override.get('target_acceptance', target_acc))
             proposals[block_name] = HybridBlockProposal(
                 idx=np.asarray(idx, dtype=int), name=block_name, scale=initial_scale,
-                weights=mix or {'adaptive': 0.45, 'scam': 0.25, 'fixed': 0.15, 'de': 0.15},
+                weights=block_mix or {
+                    'adaptive': 0.45, 'scam': 0.25, 'fixed': 0.15,
+                    'wide': 0.0, 'de': 0.15,
+                },
                 warmup=int(adapt_cfg.get('warmup', 0)) if adapt_cfg.get('enabled', False) else 0,
                 target_acceptance=target_acc,
-                adapt_interval=int(adapt_cfg.get('interval', adapt_cfg.get('window', 100))),
-                window=int(adapt_cfg.get('window', 1000)),
+                adapt_interval=int(override.get('adapt_interval', adapt_cfg.get('interval', adapt_cfg.get('window', 100)))),
+                window=int(override.get('window', adapt_cfg.get('window', 1000))),
                 min_scale=float(adapt_cfg.get('min_scale', 1e-6)),
                 max_scale=float(adapt_cfg.get('max_scale', 10.0)),
-                shrink=float(adapt_cfg.get('covariance_shrinkage', 0.15)),
+                shrink=float(override.get('covariance_shrinkage', adapt_cfg.get('covariance_shrinkage', 0.15))),
+                fixed_scale=(None if 'fixed_scale' not in override else float(override['fixed_scale'])),
+                wide_scale=float(override.get('wide_scale', hybrid_cfg.get('wide_scale', 5.0))),
             )
         hybrid_move = HybridRandomScanMove(
             proposals=proposals, delayed_blocks=delayed_blocks if use_da else set(),
@@ -370,10 +383,20 @@ def _build_sampler_from_model(config: dict[str, Any], model, pv, extra_metadata:
                 ),
             )
 
+    from .naming import parameter_output_names
+    output_names, parameter_name_map = parameter_output_names(
+        pv.names, timing_names, timing_idx
+    )
     metadata = dict(extra_metadata)
     metadata.update({
-        'names': pv.names,
-        'blocks': {k: [pv.names[int(i)] for i in idx] for k, idx in pv.blocks().items()},
+        'names': output_names,
+        'display_names': output_names,
+        'raw_names': list(pv.names),
+        'parameter_name_map': parameter_name_map,
+        'blocks': {
+            k: [output_names[int(i)] for i in idx]
+            for k, idx in pv.blocks().items()
+        },
         'block_counts': {k: int(len(idx)) for k, idx in pv.blocks().items()},
         'initial_scales': proposal_scales(sampler),
         'active_white_noise': _active_white_noise_metadata(pv.names),
@@ -862,9 +885,18 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
             pbar.close()
 
     assert chain is not None and logpost is not None and final is not None
-    write_chain_npz(outdir / 'chain.npz', chain, logpost, built.pv.names, config=config, metadata=built.metadata)
+    output_names = list(built.metadata.get('display_names', built.pv.names))
+    write_chain_npz(
+        outdir / 'chain.npz',
+        chain,
+        logpost,
+        output_names,
+        raw_names=list(built.pv.names),
+        config=config,
+        metadata=built.metadata,
+    )
     if write_csv:
-        write_chain_csv(outdir / 'chain.csv', chain, logpost, built.pv.names)
+        write_chain_csv(outdir / 'chain.csv', chain, logpost, output_names)
 
     final_lp = float(built.target.logprior(chain[-1]))
     final_ll = float(built.target.loglike(chain[-1])) if np.isfinite(final_lp) else float('-inf')
@@ -873,7 +905,7 @@ def run_config(config_path: str | Path, resume_checkpoint: str | Path | None = N
     scales = proposal_scales(built.sampler)
     summary = summarize_chain(chain, logpost)
     burn = int(run_cfg.get('burn', max(0, chain.shape[0] // 5)))
-    posterior = posterior_summary(chain, built.pv.names, burn=burn)
+    posterior = posterior_summary(chain, output_names, burn=burn)
     diagnostics = {
         'version_target': __import__('ptablox').__version__,
         'status': 'single-pulsar beta; diagnostics/plotting/harness stabilization release, not production 1.0',

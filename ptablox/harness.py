@@ -204,6 +204,69 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
             "adapt_updates": report["adapt_updates"],
         }
 
+
+    def hybrid_timing_label_and_exact_dm_check():
+        from .hybrid_blocks import build_hybrid_blocks
+        from .naming import parameter_output_names
+        from .proposals.hybrid import HybridBlockProposal
+
+        raw = [
+            "J0030+0451_timing model_tmparams_0",
+            "J0030+0451_timing model_tmparams_1",
+            "J0030+0451_timing model_tmparams_2",
+            "J0030+0451_timing model_tmparams_3",
+            "J0030+0451_red_noise_gamma",
+            "J0030+0451_red_noise_log10_A",
+        ]
+        display, mapping = parameter_output_names(
+            raw, ["F0", "F1", "DM", "PX"], [0, 1, 2, 3]
+        )
+        assert display[:4] == [
+            "J0030+0451_F0",
+            "J0030+0451_F1",
+            "J0030+0451_DM",
+            "J0030+0451_PX",
+        ]
+        blocks, delayed, _ = build_hybrid_blocks(
+            raw,
+            {"timing": np.array([0, 1, 2, 3]), "red": np.array([4, 5])},
+            ["F0", "F1", "DM", "PX"],
+            {
+                "spin": np.array([0, 1]),
+                "dispersion": np.array([2]),
+                "astrometry": np.array([3]),
+            },
+            {
+                "spin_red_bridge": True,
+                "spin_dispersion_bridge": True,
+                "exact_timing_blocks": ["dispersion"],
+            },
+        )
+        assert "bridge:spin_dispersion" in blocks
+        assert "timing:dispersion" not in delayed
+        assert "timing:spin" in delayed
+
+        proposal = HybridBlockProposal(
+            np.array([0]),
+            "wide_test",
+            scale=0.1,
+            warmup=0,
+            weights={"adaptive": 0.0, "scam": 0.0, "fixed": 0.0, "wide": 1.0, "de": 0.0},
+            wide_scale=6.0,
+        )
+        proposal.cov = np.array([[4.0]])
+        proposal.cov_ready = True
+        y = proposal.draw(np.array([0.0]), np.random.default_rng(9))
+        assert proposal.last_kernel == "wide"
+        assert np.isfinite(y[0]) and y[0] != 0.0
+        return {
+            "display_names": display[:4],
+            "dm_raw_name": raw[2],
+            "dm_display_name": mapping[raw[2]],
+            "dispersion_uses_exact_mh": True,
+            "spin_dispersion_bridge": blocks["bridge:spin_dispersion"].tolist(),
+        }
+
     def synthetic_io_check():
         return _synthetic_run_dir(root / "synthetic_run")
 
@@ -241,6 +304,7 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
     checks.append(_check("deterministic_resume_equivalence", resume_equivalence_check))
     checks.append(_check("hybrid_resume_equivalence", hybrid_resume_equivalence_check))
     checks.append(_check("hybrid_adaptation_scale", hybrid_adaptation_scale_check))
+    checks.append(_check("hybrid_timing_labels_exact_dm_wide", hybrid_timing_label_and_exact_dm_check))
     checks.append(_check("synthetic_run_directory_io", synthetic_io_check))
     checks.append(_check("timing_manifold_no_fit", timing_manifold_check))
 

@@ -86,15 +86,34 @@ def build_hybrid_blocks(names: list[str], pv_blocks: dict[str, np.ndarray], timi
                 blocks[key] = np.asarray(sorted(set(widx + eidx)), dtype=int)
                 weights[key] = float((cfg.get("weights", {}) or {}).get(key, 0.35))
 
-    # Spin-red structural bridge.
+    # Structural timing/noise bridges.
     red_idx = family_groups.get("red", [])
     spin_idx = None
+    dispersion_idx = None
     for label, idx in timing_blocks.items():
-        if label.split("_", 1)[0] == "spin": spin_idx = list(map(int, idx)); break
+        root = label.split("_", 1)[0]
+        if root == "spin" and spin_idx is None:
+            spin_idx = list(map(int, idx))
+        elif root == "dispersion" and dispersion_idx is None:
+            dispersion_idx = list(map(int, idx))
     if bool(cfg.get("spin_red_bridge", True)) and spin_idx and red_idx:
         key = "bridge:spin_red"
         blocks[key] = np.asarray(spin_idx + list(red_idx), dtype=int)
         weights[key] = float((cfg.get("weights", {}) or {}).get(key, 0.25))
+    if bool(cfg.get("spin_dispersion_bridge", False)) and spin_idx and dispersion_idx:
+        key = "bridge:spin_dispersion"
+        blocks[key] = np.asarray(spin_idx + dispersion_idx, dtype=int)
+        weights[key] = float((cfg.get("weights", {}) or {}).get(key, 0.5))
+
+    # Timing blocks can be forced to exact MH when a frozen delayed-acceptance
+    # surrogate appears to inhibit global exploration. Accept either the short
+    # physical family name (e.g. ``dispersion``) or the full block key.
+    exact_timing = {str(x) for x in (cfg.get("exact_timing_blocks", []) or [])}
+    for key in list(delayed):
+        short = key.split(":", 1)[1] if ":" in key else key
+        root = short.split("_", 1)[0]
+        if key in exact_timing or short in exact_timing or root in exact_timing:
+            delayed.remove(key)
 
     # Ensure any uncategorized non-timing parameters remain reachable.
     covered = set(int(i) for idx in blocks.values() for i in idx)

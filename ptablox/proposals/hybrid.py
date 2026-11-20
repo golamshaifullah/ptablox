@@ -38,7 +38,7 @@ class HybridBlockProposal:
     scale: float = 0.1
     init_cov: Array | None = None
     weights: dict[str, float] = field(default_factory=lambda: {
-        "adaptive": 0.45, "scam": 0.25, "fixed": 0.15, "de": 0.15,
+        "adaptive": 0.45, "scam": 0.25, "fixed": 0.15, "wide": 0.0, "de": 0.15,
     })
     warmup: int = 0
     target_acceptance: float = 0.35
@@ -51,6 +51,7 @@ class HybridBlockProposal:
     de_gamma: float | None = None
     fixed_scale: float | None = None
     scam_scale: float | None = None
+    wide_scale: float = 5.0
 
     symmetric: bool = True
 
@@ -65,13 +66,16 @@ class HybridBlockProposal:
             if self.fixed_scale is None else self.fixed_scale
         )
         self.scam_scale = float(self.scale if self.scam_scale is None else self.scam_scale)
+        self.wide_scale = float(self.wide_scale)
+        if not np.isfinite(self.wide_scale) or self.wide_scale <= 0:
+            raise ValueError("wide_scale must be finite and positive")
         self.cov = _regularize_cov(
             np.eye(self.idx.size) if self.init_cov is None else self.init_cov,
             self.idx.size, self.ridge, self.shrink,
         )
         self.cov_ready = self.init_cov is not None
 
-        keys = ("adaptive", "scam", "fixed", "de")
+        keys = ("adaptive", "scam", "fixed", "wide", "de")
         vals = np.asarray([float(self.weights.get(k, 0.0)) for k in keys])
         if np.any(vals < 0) or vals.sum() <= 0:
             raise ValueError("proposal mixture weights must be non-negative and non-zero")
@@ -111,6 +115,13 @@ class HybridBlockProposal:
             )
         elif kernel == "fixed":
             step = self._gaussian(rng, np.eye(self.idx.size), self.fixed_scale)
+        elif kernel == "wide":
+            if self.cov_ready:
+                step = self._gaussian(rng, self.cov, self.wide_scale)
+            else:
+                step = self._gaussian(
+                    rng, np.eye(self.idx.size), self.wide_scale * self._initial_scale
+                )
         elif kernel == "de" and len(self._history) >= 4:
             a, b = rng.choice(len(self._history), size=2, replace=False)
             gamma = self.de_gamma
@@ -190,6 +201,7 @@ class HybridBlockProposal:
             "scale": float(self.scale),
             "scam_scale": float(self.scam_scale),
             "fixed_scale": float(self.fixed_scale),
+            "wide_scale": float(self.wide_scale),
             "covariance_ready": bool(self.cov_ready),
             "covariance": self.cov.tolist(),
             "n_proposed": int(self.n_proposed),
@@ -206,6 +218,7 @@ class HybridBlockProposal:
             "scale": float(self.scale),
             "scam_scale": float(self.scam_scale),
             "fixed_scale": float(self.fixed_scale),
+            "wide_scale": float(self.wide_scale),
             "initial_scale": float(self._initial_scale),
             "cov_ready": bool(self.cov_ready),
             "cov": self.cov.tolist(),
@@ -226,6 +239,7 @@ class HybridBlockProposal:
         self.scale = float(state.get("scale", self.scale))
         self.scam_scale = float(state.get("scam_scale", self.scam_scale))
         self.fixed_scale = float(state.get("fixed_scale", self.fixed_scale))
+        self.wide_scale = float(state.get("wide_scale", self.wide_scale))
         self._initial_scale = float(state.get("initial_scale", self._initial_scale))
         self.cov_ready = bool(state.get("cov_ready", self.cov_ready))
 

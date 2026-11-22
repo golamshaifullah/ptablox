@@ -218,8 +218,12 @@ def run_selftest(*, outdir: str | Path | None = None, include_plots: bool = True
             "J0030+0451_red_noise_gamma",
             "J0030+0451_red_noise_log10_A",
         ]
+        # Production model builders provide these as NumPy arrays.  This is a
+        # regression test for ndarray truth-value handling in the label layer.
         display, mapping = parameter_output_names(
-            raw, ["F0", "F1", "DM", "PX"], [0, 1, 2, 3]
+            np.asarray(raw, dtype=object),
+            np.asarray(["F0", "F1", "DM", "PX"], dtype=object),
+            np.asarray([0, 1, 2, 3], dtype=int),
         )
         assert display[:4] == [
             "J0030+0451_F0",

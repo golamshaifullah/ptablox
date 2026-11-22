@@ -21,8 +21,11 @@ def parameter_output_names(
     raw = [str(x) for x in raw_names]
     out = list(raw)
     mapping: dict[str, str] = {}
-    params = [str(x) for x in (timing_params or [])]
-    indices = [int(x) for x in (timing_indices or [])]
+    # Do not use ``values or []`` here: NumPy arrays deliberately reject
+    # scalar truth-value testing when they contain more than one element.
+    # Model builders normally supply timing indices as ndarray objects.
+    params = [] if timing_params is None else [str(x) for x in timing_params]
+    indices = [] if timing_indices is None else [int(x) for x in timing_indices]
     if len(params) != len(indices):
         raise ValueError(
             f"timing label mismatch: {len(params)} labels for {len(indices)} indices"

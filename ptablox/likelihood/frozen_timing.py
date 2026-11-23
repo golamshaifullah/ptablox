@@ -30,6 +30,11 @@ class FrozenBlockQuadraticLogLike:
     The object is a deterministic, frozen approximate target. It may be used in
     stage one of delayed acceptance. It must not replace the exact stage-two
     likelihood.
+
+    Automatic mode retains all within-block cross derivatives, regardless of
+    block size. ``max_full_block_size`` is retained for configuration/report
+    compatibility only; it no longer silently selects a diagonal screen.
+    Explicit ``hessian="diagonal"`` and ``hessian="none"`` remain available.
     """
 
     x_ref: Array
@@ -93,11 +98,7 @@ class FrozenBlockQuadraticLogLike:
             missing = [timing_names[i] for i in sorted(set(range(timing_idx.size)) - seen)]
             raise ValueError(f"Timing blocks do not cover all timing coordinates: {missing}")
         block_hessian_modes = {
-            name: (
-                "full" if hessian == "auto" and local.size <= max_full_block_size
-                else "diagonal" if hessian == "auto"
-                else hessian
-            )
+            name: ("full" if hessian == "auto" else hessian)
             for name, local in local_blocks.items()
         }
 
@@ -186,6 +187,8 @@ class FrozenBlockQuadraticLogLike:
             "hessian_mode": self.hessian_mode,
             "block_hessian_modes": dict(self.block_hessian_modes),
             "max_full_block_size": int(self.max_full_block_size),
+            "max_full_block_size_applied": False,
+            "automatic_hessian_policy": "full_within_each_block",
             "finite_difference_steps": {
                 name: float(self.step[i]) for i, name in enumerate(self.timing_names)
             },
